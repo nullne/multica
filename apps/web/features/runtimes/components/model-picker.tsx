@@ -1,26 +1,21 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, Loader2, Sparkles } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Check, ChevronDown, Loader2, RefreshCw, Sparkles } from "lucide-react";
+import { toast } from "sonner";
 
 import { api } from "@/shared/api";
+import { providerLabel } from "@/shared/agent-config";
 import type {
   AgentModelConfig,
   AgentRuntime,
+  Daemon,
   ModelListRequest,
   RuntimeModel,
 } from "@/shared/types";
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "@/components/ui/popover";
+import { Popover, PopoverClose, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Input } from "@/components/ui/input";
 import { useRuntimeStore } from "../store";
-
-// ---------------------------------------------------------------------------
-// Discovery (initiate + poll, module-level cache)
-// ---------------------------------------------------------------------------
 
 const POLL_INTERVAL_MS = 500;
 const POLL_TIMEOUT_MS = 30_000;
@@ -35,9 +30,7 @@ function isTerminal(status: ModelListRequest["status"]): boolean {
 
 async function discoverModels(runtimeId: string): Promise<ModelListRequest> {
   const cached = discoveryCache.get(runtimeId);
-  if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
-    return cached.result;
-  }
+  if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.result;
   const running = inflight.get(runtimeId);
   if (running) return running;
 
@@ -48,6 +41,9 @@ async function discoverModels(runtimeId: string): Promise<ModelListRequest> {
     while (!isTerminal(current.status) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
       current = await api.getModelListResult(runtimeId, req.id);
+    }
+    if (!isTerminal(current.status)) {
+      return { ...current, status: "timeout" as const, error: "Model discovery timed out" };
     }
     if (current.status === "completed") {
       discoveryCache.set(runtimeId, { result: current, at: Date.now() });
@@ -63,280 +59,259 @@ async function discoverModels(runtimeId: string): Promise<ModelListRequest> {
   }
 }
 
-/** Picks the discovery target: the most recently seen online runtime for a provider. */
-function pickRuntime(runtimes: AgentRuntime[], provider: string): AgentRuntime | null {
-  const candidates = runtimes.filter(
-    (r) => r.provider === provider && r.status === "online",
-  );
-  if (candidates.length === 0) return null;
-  return candidates.reduce((best, r) =>
-    (r.last_seen_at ?? "") > (best.last_seen_at ?? "") ? r : best,
-  );
+/** A selected environment never falls back to a different machine. */
+export function pickModelDiscoveryRuntime(
+  runtimes: AgentRuntime[],
+  provider: string,
+  defaultDaemonId?: string | null,
+  daemons: Daemon[] = [],
+): AgentRuntime | null {
+  const candidates = runtimes.filter((runtime) => {
+    if (runtime.provider !== provider || runtime.status !== "online" || runtime.auth_status !== "ready") return false;
+    if (defaultDaemonId && runtime.daemon_ref !== defaultDaemonId) return false;
+    const daemon = daemons.find((entry) => entry.id === runtime.daemon_ref);
+    if (defaultDaemonId && !daemon) return false;
+    return !daemon || (daemon.status === "online" && !daemon.archived_at);
+  });
+  return candidates.reduce<AgentRuntime | null>((best, runtime) =>
+    !best || (runtime.last_seen_at ?? "") > (best.last_seen_at ?? "") ? runtime : best,
+  null);
 }
 
 interface ModelsState {
+  runtimeId: string | null;
   loading: boolean;
   models: RuntimeModel[];
   supported: boolean;
   error: string | null;
+  source: string | null;
 }
 
-/**
- * useRuntimeModels discovers the model catalog for a provider by asking an
- * online runtime of that provider (via the server's pending-request flow).
- */
-export function useRuntimeModels(provider: string): ModelsState & { runtimeOnline: boolean } {
+const emptyModelsState: ModelsState = {
+  runtimeId: null,
+  loading: false,
+  models: [],
+  supported: true,
+  error: null,
+  source: null,
+};
+
+export function useRuntimeModels(provider: string, defaultDaemonId?: string | null) {
   const runtimes = useRuntimeStore((s) => s.runtimes);
+  const daemons = useRuntimeStore((s) => s.daemons);
   const fetching = useRuntimeStore((s) => s.fetching);
   const fetchAll = useRuntimeStore((s) => s.fetchAll);
 
-  // Hydrate the runtimes store if nothing loaded it yet (e.g. the picker is
-  // rendered inside the create-agent dialog before visiting the runtimes page).
   useEffect(() => {
-    if (fetching && runtimes.length === 0) {
-      void fetchAll();
-    }
+    if (fetching && runtimes.length === 0) void fetchAll();
+    // Hydrate once; the existing store owns subsequent runtime updates.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const runtime = useMemo(() => pickRuntime(runtimes, provider), [runtimes, provider]);
+  const runtime = useMemo(
+    () => pickModelDiscoveryRuntime(runtimes, provider, defaultDaemonId, daemons),
+    [runtimes, provider, defaultDaemonId, daemons],
+  );
   const runtimeId = runtime?.id ?? null;
-
-  const [state, setState] = useState<ModelsState>({
-    loading: false,
-    models: [],
-    supported: true,
-    error: null,
-  });
+  const [state, setState] = useState<ModelsState>(emptyModelsState);
+  const [refreshCount, setRefreshCount] = useState(0);
 
   useEffect(() => {
-    if (!runtimeId) {
-      setState({ loading: false, models: [], supported: true, error: null });
-      return;
-    }
+    if (!runtimeId) return;
     let alive = true;
-    setState((s) => ({ ...s, loading: true, error: null }));
+    setState({ ...emptyModelsState, runtimeId, loading: true });
     discoverModels(runtimeId)
       .then((result) => {
         if (!alive) return;
-        if (result.status === "completed") {
-          setState({
-            loading: false,
-            models: result.models ?? [],
-            supported: result.supported,
-            error: null,
-          });
-        } else {
-          setState({
-            loading: false,
-            models: [],
-            supported: true,
-            error: result.error || "model discovery failed",
-          });
-        }
+        setState({
+          runtimeId,
+          loading: false,
+          models: result.status === "completed" ? result.models ?? [] : [],
+          supported: result.status === "completed" ? result.supported : true,
+          error: result.status === "completed" ? null : result.error || "Model discovery failed",
+          source: result.status === "completed" ? result.source ?? null : null,
+        });
       })
-      .catch((err: unknown) => {
+      .catch((error: unknown) => {
         if (!alive) return;
         setState({
-          loading: false,
-          models: [],
-          supported: true,
-          error: err instanceof Error ? err.message : "model discovery failed",
+          ...emptyModelsState,
+          runtimeId,
+          error: error instanceof Error ? error.message : "Model discovery failed",
         });
       });
-    return () => {
-      alive = false;
-    };
-  }, [runtimeId]);
+    return () => { alive = false; };
+  }, [runtimeId, refreshCount]);
 
-  return { ...state, runtimeOnline: runtimeId != null };
+  const daemon = daemons.find((entry) => entry.id === runtime?.daemon_ref);
+  const runtimeLabel = runtime
+    ? `${daemon?.device_name || daemon?.daemon_id || runtime.name} (${providerLabel(provider)})`
+    : null;
+  const unavailable = defaultDaemonId
+    ? "Selected environment has no online, authenticated runtime for this provider. No other environment will be used."
+    : "No online, authenticated runtime for this provider. Enter a model ID manually.";
+
+  return {
+    ...(runtimeId && state.runtimeId === runtimeId ? state : emptyModelsState),
+    runtimeOnline: runtimeId !== null,
+    runtimeLabel,
+    unavailable,
+    refresh: () => {
+      if (runtimeId) discoveryCache.delete(runtimeId);
+      void fetchAll();
+      setRefreshCount((count) => count + 1);
+    },
+  };
 }
-
-// ---------------------------------------------------------------------------
-// ModelPicker
-// ---------------------------------------------------------------------------
 
 export function ModelPicker({
   provider,
   value,
   onChange,
-  autoSelectDefault = false,
+  defaultDaemonId,
 }: {
   provider: string;
-  /** Current selection for this provider; empty object = runtime defaults. */
+  /** Empty values always follow the executing CLI's configuration. */
   value: AgentModelConfig;
   onChange: (next: AgentModelConfig) => void;
-  /**
-   * When true and no model is set yet, the catalog's default (latest) model
-   * is auto-selected once discovery completes. Used on agent creation so new
-   * agents pick up the latest model out of the box.
-   */
-  autoSelectDefault?: boolean;
+  defaultDaemonId?: string | null;
 }) {
-  const { loading, models, supported, error, runtimeOnline } = useRuntimeModels(provider);
-  const autoSelected = useRef(false);
-
+  const { loading, models, supported, error, source, runtimeOnline, runtimeLabel, unavailable, refresh } = useRuntimeModels(provider, defaultDaemonId);
+  const [query, setQuery] = useState("");
   const selectedModel = value.model ?? "";
-  const selectedEntry = models.find((m) => m.id === selectedModel);
-  const defaultEntry = models.find((m) => m.default);
-
-  // Auto-select the catalog default (latest flagship) on creation flows.
-  useEffect(() => {
-    if (!autoSelectDefault || autoSelected.current) return;
-    if (selectedModel !== "" || !defaultEntry) return;
-    autoSelected.current = true;
-    onChange({ ...value, model: defaultEntry.id });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoSelectDefault, defaultEntry?.id, selectedModel]);
+  const selectedEntry = models.find((model) => model.id === selectedModel);
+  const filteredModels = models.filter((model) =>
+    `${model.id} ${model.label}`.toLowerCase().includes(query.toLowerCase()),
+  );
+  const customModel = query.trim();
+  const thinking = selectedEntry?.thinking;
+  const thinkingStatus = provider === "cursor" ? "unsupported" : thinking?.status ?? "unknown";
+  const thinkingLevels = thinkingStatus === "supported" ? thinking?.supported_levels ?? [] : [];
+  const selectedEffort = thinkingLevels.find((level) => level.value === value.thinking_level);
 
   const selectModel = (modelId: string) => {
     const next: AgentModelConfig = { ...value, model: modelId || undefined };
-    // Keep thinking_level only when the new model still supports it.
-    if (next.thinking_level) {
-      const entry = models.find((m) => m.id === modelId);
-      const levels = entry?.thinking?.supported_levels ?? [];
-      if (modelId !== "" && entry && !levels.some((l) => l.value === next.thinking_level)) {
-        next.thinking_level = undefined;
-      }
+    const capability = models.find((model) => model.id === modelId)?.thinking;
+    const incompatible = modelId !== "" && (
+      provider === "cursor" || capability?.status === "unsupported" || (
+        capability?.status === "supported" &&
+        !capability.supported_levels.some((level) => level.value === next.thinking_level)
+      )
+    );
+    if (modelId !== selectedModel && next.thinking_level && incompatible) {
+      const effort = next.thinking_level;
+      next.thinking_level = undefined;
+      toast.info(`Effort "${effort}" cleared: ${modelId} does not support it.`);
     }
     onChange(next);
   };
 
-  if (!supported) {
-    return (
-      <div className="text-xs italic text-muted-foreground py-1.5">
-        Model is managed by the runtime
-      </div>
-    );
-  }
-
-  // No discovered catalog (offline runtime or failed discovery): fall back
-  // to manual entry so power users can still pin a model ID.
-  const manualEntry = !loading && models.length === 0;
-
-  const thinkingLevels = selectedEntry?.thinking?.supported_levels
-    ?? (selectedModel === "" ? defaultEntry?.thinking?.supported_levels : undefined)
-    ?? [];
+  const optionClass = "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
   return (
-    <div className="flex flex-wrap items-center gap-2">
-      {loading ? (
-        <div className="flex items-center gap-2 rounded-lg border border-dashed px-3 py-2 text-sm text-muted-foreground">
-          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          <span>Discovering models…</span>
-        </div>
-      ) : manualEntry ? (
-        <div className="flex flex-col gap-1">
-          <Input
-            value={selectedModel}
-            onChange={(e) => selectModel(e.target.value.trim())}
-            placeholder="Model ID (optional — empty = default)"
-            className="h-8 w-64 text-sm"
-          />
-          <span className="text-xs text-muted-foreground">
-            {runtimeOnline
-              ? error
-                ? `Model discovery failed: ${error}`
-                : "No models discovered — enter a model ID manually"
-              : "No online runtime for this provider — enter a model ID manually"}
-          </span>
-        </div>
-      ) : (
+    <div className="min-w-0 flex-1 space-y-1.5" data-model-provider={provider}>
+      <div className="flex flex-wrap items-center gap-2">
         <Popover>
-          <PopoverTrigger
-            render={
-              <button
-                type="button"
-                className="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm hover:bg-muted transition-colors"
-              >
-                <Sparkles className="h-3.5 w-3.5 text-muted-foreground" />
-                <span className="font-medium">
-                  {selectedEntry?.label ?? (selectedModel || "Default")}
-                </span>
-                {selectedModel === "" && defaultEntry && (
-                  <span className="text-xs text-muted-foreground">({defaultEntry.label})</span>
-                )}
-                <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
-              </button>
-            }
-          />
-          <PopoverContent align="start" className="max-h-72 w-72 overflow-y-auto p-1">
+          <PopoverTrigger render={
             <button
               type="button"
-              onClick={() => selectModel("")}
-              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-accent transition-colors"
+              aria-label={`${providerLabel(provider)} model: ${selectedEntry?.label ?? (selectedModel || "Follow CLI config")}`}
+              className="flex max-w-full items-center gap-2 rounded-lg border px-3 py-2 text-sm hover:bg-muted disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              disabled={!supported}
             >
-              <span className="flex-1 text-left">Default</span>
-              {selectedModel === "" && <Check className="h-3.5 w-3.5 text-muted-foreground" />}
+              <Sparkles className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              <span className="truncate font-medium" title={selectedModel || "Follow CLI config"}>
+                {selectedEntry?.label ?? (selectedModel || "Follow CLI config")}
+              </span>
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
             </button>
-            {models.map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => selectModel(m.id)}
-                className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-accent transition-colors"
-              >
-                <span className="flex-1 truncate text-left">{m.label}</span>
-                {m.default && (
-                  <span className="rounded bg-primary/10 px-1 py-0.5 text-[10px] text-primary">
-                    latest
-                  </span>
-                )}
-                {m.id === selectedModel && <Check className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />}
-              </button>
-            ))}
+          } />
+          <PopoverContent align="start" className="w-72 max-w-[calc(100vw-2rem)] p-1">
+            <Input
+              aria-label={`${providerLabel(provider)} model ID`}
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && customModel) {
+                  event.preventDefault();
+                  selectModel(customModel);
+                }
+              }}
+              placeholder="Search or enter a custom model ID"
+              className="mb-1 h-8 text-sm"
+            />
+            <div className="max-h-56 overflow-y-auto">
+              <PopoverClose render={<button type="button" onClick={() => selectModel("")} className={optionClass} />}>
+                <span className="flex-1 text-left">Follow CLI config</span>
+                {!selectedModel && <Check className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />}
+              </PopoverClose>
+              {customModel && !models.some((model) => model.id === customModel) && (
+                <PopoverClose render={<button type="button" onClick={() => selectModel(customModel)} className={optionClass} />}>
+                  <span className="truncate text-left" title={customModel}>Use custom model: {customModel}</span>
+                </PopoverClose>
+              )}
+              {filteredModels.map((model) => (
+                <PopoverClose key={model.id} render={<button type="button" onClick={() => selectModel(model.id)} className={optionClass} title={model.id} />}>
+                  <span className="min-w-0 flex-1 truncate text-left">{model.label}</span>
+                  {model.default && <span className="shrink-0 text-[10px] text-muted-foreground">CLI default</span>}
+                  {model.id === selectedModel && <Check className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />}
+                </PopoverClose>
+              ))}
+            </div>
           </PopoverContent>
         </Popover>
-      )}
 
-      {thinkingLevels.length > 0 && (
-        <Popover>
-          <PopoverTrigger
-            render={
-              <button
-                type="button"
-                className="flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-sm text-muted-foreground hover:bg-muted transition-colors"
-              >
-                <span>
-                  Thinking:{" "}
-                  <span className="font-medium text-foreground">
-                    {thinkingLevels.find((l) => l.value === value.thinking_level)?.label ?? "Default"}
+        {provider !== "cursor" && (thinkingLevels.length > 0 || value.thinking_level) && (
+          <Popover>
+            <PopoverTrigger render={
+              <button type="button" aria-label={`${providerLabel(provider)} effort: ${selectedEffort?.label ?? (value.thinking_level || "Follow CLI config")}`} className="flex max-w-full items-center gap-1.5 rounded-lg border px-2.5 py-2 text-sm text-muted-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                <span className="truncate" title={value.thinking_level}>Effort: <span className="font-medium text-foreground">{selectedEffort?.label ?? (value.thinking_level || "Follow CLI config")}</span></span>
+                <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+              </button>
+            } />
+            <PopoverContent align="start" className="w-56 p-1">
+              <PopoverClose render={<button type="button" onClick={() => onChange({ ...value, thinking_level: undefined })} className={optionClass} />}>
+                <span className="flex-1 text-left">Follow CLI config</span>
+                {!value.thinking_level && <Check className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />}
+              </PopoverClose>
+              {value.thinking_level && !selectedEffort && (
+                <div className="break-all px-2 py-1.5 text-xs text-muted-foreground">Saved effort: {value.thinking_level}. Capability {thinkingStatus}.</div>
+              )}
+              {thinkingLevels.map((level) => (
+                <PopoverClose key={level.value} render={<button type="button" onClick={() => onChange({ ...value, thinking_level: level.value })} className={optionClass} />}>
+                  <span className="flex-1 text-left">
+                    <span className="block">{level.label}</span>
+                    {level.description && <span className="block text-xs text-muted-foreground">{level.description}</span>}
                   </span>
-                </span>
-                <ChevronDown className="h-3.5 w-3.5" />
-              </button>
-            }
-          />
-          <PopoverContent align="start" className="w-56 p-1">
-            <button
-              type="button"
-              onClick={() => onChange({ ...value, thinking_level: undefined })}
-              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-accent transition-colors"
-            >
-              <span className="flex-1 text-left">Default</span>
-              {!value.thinking_level && <Check className="h-3.5 w-3.5 text-muted-foreground" />}
-            </button>
-            {thinkingLevels.map((l) => (
-              <button
-                key={l.value}
-                type="button"
-                onClick={() => onChange({ ...value, thinking_level: l.value })}
-                className="flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-accent transition-colors"
-              >
-                <span className="flex-1 text-left">
-                  <span className="block">{l.label}</span>
-                  {l.description && (
-                    <span className="block text-xs text-muted-foreground">{l.description}</span>
-                  )}
-                </span>
-                {l.value === value.thinking_level && (
-                  <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                )}
-              </button>
-            ))}
-          </PopoverContent>
-        </Popover>
+                  {level.value === value.thinking_level && <Check className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />}
+                </PopoverClose>
+              ))}
+            </PopoverContent>
+          </Popover>
+        )}
+      </div>
+      {provider === "cursor" && (
+        <p className="text-xs text-muted-foreground">
+          Effort is part of the Cursor Agent model ID; independent effort is unavailable.
+          {value.thinking_level && <span className="block break-all">Saved effort: {value.thinking_level}. <button type="button" onClick={() => onChange({ ...value, thinking_level: undefined })} className="underline hover:text-foreground">Clear unsupported effort</button></span>}
+        </p>
       )}
+      {provider !== "cursor" && thinkingStatus === "unsupported" && (
+        <p className="text-xs text-muted-foreground">This model does not support independent effort overrides.</p>
+      )}
+      {provider !== "cursor" && thinkingStatus === "unknown" && value.thinking_level && (
+        <p className="text-xs text-muted-foreground">Effort capability unknown. The saved override is retained.</p>
+      )}
+      <div className="flex min-w-0 items-start gap-1.5 text-xs text-muted-foreground" aria-live="polite">
+        {loading && <Loader2 className="mt-0.5 h-3 w-3 shrink-0 animate-spin" />}
+        <span className="min-w-0 flex-1 break-words">
+          {!runtimeOnline ? unavailable : loading ? `Discovering models on ${runtimeLabel}…` : error ? `Model discovery failed on ${runtimeLabel}: ${error}` : !supported ? `Model selection unavailable on ${runtimeLabel}. Existing overrides are shown unchanged.` : `Catalog from ${runtimeLabel}${source ? ` — ${source}` : ""}${models.length === 0 ? ". No models reported; enter a model ID manually." : ""}`}
+        </span>
+        <button type="button" onClick={refresh} disabled={loading} aria-label={`${error || !runtimeOnline ? "Retry" : "Refresh"} ${providerLabel(provider)} models`} className="flex shrink-0 items-center gap-1 rounded px-1 py-0.5 hover:bg-muted hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+          <RefreshCw className="h-3 w-3" />
+          {error || !runtimeOnline ? "Retry" : "Refresh"}
+        </button>
+      </div>
     </div>
   );
 }

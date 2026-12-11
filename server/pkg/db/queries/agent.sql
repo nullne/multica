@@ -116,8 +116,7 @@ SET status = 'completed',
     result = $2,
     session_id = $3,
     work_dir = $4,
-    model = COALESCE(sqlc.narg(model), model),
-    thinking_level = COALESCE(sqlc.narg(thinking_level), thinking_level)
+    resolved_model = COALESCE(sqlc.narg(resolved_model), resolved_model)
 WHERE id = $1 AND status = 'running'
 RETURNING *;
 
@@ -125,8 +124,15 @@ RETURNING *;
 UPDATE agent_task_queue
 SET provider = COALESCE(sqlc.narg(provider), provider),
     model = COALESCE(sqlc.narg(model), model),
-    thinking_level = COALESCE(sqlc.narg(thinking_level), thinking_level)
-WHERE id = $1 AND status IN ('queued', 'dispatched', 'running')
+    thinking_level = COALESCE(sqlc.narg(thinking_level), thinking_level),
+    resolved_model = COALESCE(sqlc.narg(resolved_model), resolved_model)
+WHERE id = $1 AND (
+    status IN ('queued', 'dispatched', 'running')
+    OR (status = 'cancelled'
+        AND sqlc.narg(provider)::text IS NULL
+        AND sqlc.narg(model)::text IS NULL
+        AND sqlc.narg(thinking_level)::text IS NULL)
+)
 RETURNING *;
 
 -- name: SetAgentTaskResultComment :one
@@ -139,11 +145,14 @@ WHERE id = $1 AND result_comment_id IS NULL
 RETURNING *;
 
 -- name: GetLastTaskSession :one
--- Returns the session_id and work_dir from the most recent completed task
--- for a given (agent_id, issue_id) pair, used for session resumption.
-SELECT session_id, work_dir FROM agent_task_queue
-WHERE agent_id = $1 AND issue_id = $2 AND status = 'completed' AND session_id IS NOT NULL
-ORDER BY completed_at DESC
+-- Resume only sessions created by the same provider on the same daemon.
+SELECT task.session_id, task.work_dir
+FROM agent_task_queue task
+JOIN agent_runtime runtime ON runtime.id = task.runtime_id
+WHERE task.agent_id = $1 AND task.issue_id = $2
+  AND task.provider = $3 AND runtime.daemon_ref = sqlc.narg(daemon_ref)
+  AND task.status = 'completed' AND task.session_id IS NOT NULL
+ORDER BY task.completed_at DESC
 LIMIT 1;
 
 -- name: FailAgentTask :one

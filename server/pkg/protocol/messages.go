@@ -32,6 +32,16 @@ type TaskCompletedPayload struct {
 	Output     string `json:"output,omitempty"`
 }
 
+// TaskMetadataPayload notifies clients when launch configuration is recorded.
+type TaskMetadataPayload struct {
+	TaskID        string  `json:"task_id"`
+	IssueID       string  `json:"issue_id"`
+	Provider      string  `json:"provider"`
+	Model         string  `json:"model"`
+	ThinkingLevel string  `json:"thinking_level"`
+	ResolvedModel *string `json:"resolved_model"`
+}
+
 // TaskMessagePayload represents a single agent execution message (tool call, text, etc.)
 type TaskMessagePayload struct {
 	TaskID  string         `json:"task_id"`

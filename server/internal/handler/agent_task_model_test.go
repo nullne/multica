@@ -6,6 +6,9 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/nullne/multica/server/internal/events"
+	"github.com/nullne/multica/server/pkg/protocol"
 )
 
 func seedTaskModelTestRun(t *testing.T, status string) (issueID string, taskID string) {
@@ -57,6 +60,12 @@ func seedTaskModelTestRun(t *testing.T, status string) (issueID string, taskID s
 
 func TestReportTaskExecutionMetadataPersistsTaskModelFields(t *testing.T) {
 	_, taskID := seedTaskModelTestRun(t, "running")
+	handler := *testHandler
+	handler.Bus = events.New()
+	var metadata protocol.TaskMetadataPayload
+	handler.Bus.Subscribe(protocol.EventTaskMetadata, func(event events.Event) {
+		metadata, _ = event.Payload.(protocol.TaskMetadataPayload)
+	})
 
 	req := withURLParam(newRequest(http.MethodPost, "/api/daemon/tasks/"+taskID+"/metadata", map[string]any{
 		"provider":       "codex",
@@ -65,7 +74,10 @@ func TestReportTaskExecutionMetadataPersistsTaskModelFields(t *testing.T) {
 	}), "taskId", taskID)
 	w := httptest.NewRecorder()
 
-	testHandler.ReportTaskExecutionMetadata(w, req)
+	handler.ReportTaskExecutionMetadata(w, req)
+	if metadata.TaskID != taskID || metadata.Model != "gpt-5.5" || metadata.ThinkingLevel != "high" {
+		t.Fatalf("missing live metadata event: %+v", metadata)
+	}
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
@@ -83,13 +95,31 @@ func TestReportTaskExecutionMetadataPersistsTaskModelFields(t *testing.T) {
 	}
 }
 
-func TestCompleteTaskPersistsActualModelAndTaskRunsReturnMetadata(t *testing.T) {
+func TestExecutionMetadataCanClearOverridesToFollowCLIConfig(t *testing.T) {
+	_, taskID := seedTaskModelTestRun(t, "running")
+	req := withURLParam(newRequest(http.MethodPost, "/api/daemon/tasks/"+taskID+"/metadata", map[string]any{
+		"provider": "codex", "model": "", "thinking_level": "",
+	}), "taskId", taskID)
+	w := httptest.NewRecorder()
+	testHandler.ReportTaskExecutionMetadata(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var model, thinking string
+	if err := testPool.QueryRow(t.Context(), `SELECT model, thinking_level FROM agent_task_queue WHERE id = $1`, taskID).Scan(&model, &thinking); err != nil {
+		t.Fatal(err)
+	}
+	if model != "" || thinking != "" {
+		t.Fatalf("empty overrides must clear prior metadata, got model=%q thinking=%q", model, thinking)
+	}
+}
+
+func TestCompleteTaskPreservesOverridesAndReportsResolvedModel(t *testing.T) {
 	issueID, taskID := seedTaskModelTestRun(t, "running")
 
 	req := withURLParam(newRequest(http.MethodPost, "/api/daemon/tasks/"+taskID+"/complete", map[string]any{
 		"output":         "done",
-		"model":          "actual-model",
-		"thinking_level": "high",
+		"resolved_model": "actual-model",
 	}), "taskId", taskID)
 	w := httptest.NewRecorder()
 
@@ -114,7 +144,7 @@ func TestCompleteTaskPersistsActualModelAndTaskRunsReturnMetadata(t *testing.T) 
 	if len(runs) != 1 {
 		t.Fatalf("expected 1 task run, got %d", len(runs))
 	}
-	if runs[0]["provider"] != "codex" || runs[0]["model"] != "actual-model" || runs[0]["thinking_level"] != "high" {
+	if runs[0]["provider"] != "codex" || runs[0]["model"] != "configured-model" || runs[0]["thinking_level"] != "medium" || runs[0]["resolved_model"] != "actual-model" {
 		t.Fatalf("unexpected task run metadata: %#v", runs[0])
 	}
 }

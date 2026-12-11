@@ -21,6 +21,9 @@ type cursorBackend struct {
 }
 
 func (b *cursorBackend) Execute(ctx context.Context, prompt string, opts ExecOptions) (*Session, error) {
+	if !IsKnownThinkingValue("cursor", opts.ThinkingLevel) {
+		return nil, fmt.Errorf("Cursor Agent does not support an independent thinking level")
+	}
 	execName := b.cfg.ExecutablePath
 	if execName == "" {
 		execName = "cursor-agent"
@@ -77,6 +80,9 @@ func (b *cursorBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		startTime := time.Now()
 		var output strings.Builder
 		var sessionID string
+		var resolvedModel string
+		stream := &partialStream{}
+		thinkingBlock := 0
 		finalStatus := "completed"
 		var finalError string
 		resultSeen := false
@@ -107,6 +113,7 @@ func (b *cursorBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 				sessionID = sid
 			}
 
+			recordModel(runCtx, msgCh, &resolvedModel, evt.Model)
 			switch evt.Type {
 			case "system":
 				if evt.Subtype == "init" {
@@ -120,7 +127,22 @@ func (b *cursorBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 				}
 
 			case "assistant":
-				b.handleCursorAssistant(&evt, msgCh, &output)
+				b.handleCursorAssistant(&evt, msgCh, &output, stream)
+				var content cursorAssistantMessage
+				if json.Unmarshal(evt.Message, &content) == nil {
+					recordModel(runCtx, msgCh, &resolvedModel, content.Model)
+				}
+			case "thinking":
+				if evt.Subtype == "delta" {
+					emitStreamContent(msgCh, &output, MessageThinking, stream.delta(fmt.Sprintf("cursor-thinking:%d", thinkingBlock), evt.Text))
+				}
+				if evt.Subtype == "completed" {
+					thinkingBlock++
+				}
+			case "stream_event":
+				if model := stream.handleClaudeEvent(evt.Event, msgCh, &output); model != "" {
+					recordModel(runCtx, msgCh, &resolvedModel, model)
+				}
 
 			case "user":
 				// Older cursor-agent builds mirror Claude's stream-json
@@ -128,6 +150,7 @@ func (b *cursorBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 				b.handleCursorUser(&evt, msgCh)
 
 			case "tool_use":
+				stream.messageID = ""
 				var params map[string]any
 				if evt.Parameters != nil {
 					_ = json.Unmarshal(evt.Parameters, &params)
@@ -147,6 +170,9 @@ func (b *cursorBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 				})
 
 			case "tool_call":
+				if evt.Subtype == "started" {
+					stream.messageID = ""
+				}
 				// Legacy event shape: call_id top-level, tool_call keyed by
 				// tool type (e.g. "shellToolCall") with subtype started/completed.
 				b.handleCursorToolCall(&evt, msgCh)
@@ -230,19 +256,20 @@ func (b *cursorBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		b.cfg.Logger.Info("cursor-agent finished", "pid", cmd.Process.Pid, "status", finalStatus, "duration", duration.Round(time.Millisecond).String())
 
 		resCh <- Result{
-			Status:     finalStatus,
-			Output:     output.String(),
-			Error:      finalError,
-			DurationMs: duration.Milliseconds(),
-			SessionID:  sessionID,
-			Usage:      resultUsage,
+			Status:        finalStatus,
+			Output:        output.String(),
+			Error:         finalError,
+			DurationMs:    duration.Milliseconds(),
+			SessionID:     sessionID,
+			Usage:         resultUsage,
+			ResolvedModel: resolvedModel,
 		}
 	}()
 
 	return &Session{Messages: msgCh, Result: resCh}, nil
 }
 
-func (b *cursorBackend) handleCursorAssistant(evt *cursorStreamEvent, ch chan<- Message, output *strings.Builder) {
+func (b *cursorBackend) handleCursorAssistant(evt *cursorStreamEvent, ch chan<- Message, output *strings.Builder, stream *partialStream) {
 	if evt.Message == nil {
 		return
 	}
@@ -256,17 +283,47 @@ func (b *cursorBackend) handleCursorAssistant(evt *cursorStreamEvent, ch chan<- 
 	// Token usage is taken exclusively from "result" events (session totals)
 	// to avoid double-counting.
 
-	for _, block := range content.Content {
+	for index, block := range content.Content {
+		text := block.Text
+		kind := MessageText
+		if block.Type == "thinking" {
+			text, kind = block.Thinking, MessageThinking
+		}
+		if stream != nil && (block.Type == "text" || block.Type == "output_text" || block.Type == "thinking") {
+			s := stream
+			id := content.ID
+			if id == "" {
+				id = evt.ModelCallID
+			}
+			// Cursor's native partial format has no delta subtype: timestamped
+			// assistant events without model_call_id are incremental; the CLI
+			// also emits identified and untimestamped buffered replays.
+			nativeDelta := evt.TimestampMs != nil && evt.ModelCallID == ""
+			if nativeDelta && id == "" && s.messageID == "" {
+				s.cursorSequence++
+				s.messageID = fmt.Sprintf("cursor-native:%d", s.cursorSequence)
+			}
+			if nativeDelta {
+				s.cursorStreaming = true
+			}
+			if s.cursorStreaming && !nativeDelta && content.ID == "" {
+				// Replays have different/no identities, so they are not new
+				// blocks. Do not append them to the live transcript.
+				text = ""
+			} else {
+				key := s.blockKey(id, index, string(kind))
+				if nativeDelta || evt.Subtype == "delta" {
+					text = s.delta(key, text)
+				} else {
+					text = s.snapshot(key, text)
+				}
+			}
+		}
 		switch block.Type {
 		case "output_text", "text":
-			if block.Text != "" {
-				output.WriteString(block.Text)
-				trySend(ch, Message{Type: MessageText, Content: block.Text})
-			}
+			emitStreamContent(ch, output, MessageText, text)
 		case "thinking":
-			if block.Text != "" {
-				trySend(ch, Message{Type: MessageThinking, Content: block.Text})
-			}
+			emitStreamContent(ch, output, MessageThinking, text)
 		case "tool_use":
 			var input map[string]any
 			if block.Input != nil {
@@ -374,10 +431,14 @@ func (b *cursorBackend) accumulateResultUsage(usage map[string]TokenUsage, evt *
 // ── Cursor stream-json types ──
 
 type cursorStreamEvent struct {
-	Type      string `json:"type"`
-	Subtype   string `json:"subtype,omitempty"`
-	SessionID string `json:"session_id,omitempty"`
-	Model     string `json:"model,omitempty"`
+	Event       json.RawMessage `json:"event,omitempty"`
+	Text        string          `json:"text,omitempty"`
+	ModelCallID string          `json:"model_call_id,omitempty"`
+	TimestampMs *int64          `json:"timestamp_ms,omitempty"`
+	Type        string          `json:"type"`
+	Subtype     string          `json:"subtype,omitempty"`
+	SessionID   string          `json:"session_id,omitempty"`
+	Model       string          `json:"model,omitempty"`
 
 	// assistant fields
 	Message json.RawMessage `json:"message,omitempty"`
@@ -422,12 +483,14 @@ type cursorUsage struct {
 }
 
 type cursorAssistantMessage struct {
+	ID      string               `json:"id"`
 	Model   string               `json:"model"`
 	Content []cursorContentBlock `json:"content"`
 	Usage   *cursorUsage         `json:"usage,omitempty"`
 }
 
 type cursorContentBlock struct {
+	Thinking  string          `json:"thinking,omitempty"`
 	Type      string          `json:"type"`
 	Text      string          `json:"text,omitempty"`
 	ID        string          `json:"id,omitempty"`
@@ -487,9 +550,10 @@ func cursorErrorText(evt *cursorStreamEvent) string {
 // overridden by user-configured custom_args. Overriding these would break
 // the daemon↔cursor-agent communication protocol.
 var cursorBlockedArgs = map[string]blockedArgMode{
-	"-p":              blockedStandalone, // non-interactive print mode
-	"--output-format": blockedWithValue,  // stream-json protocol
-	"--yolo":          blockedStandalone, // auto-approval for autonomous operation
+	"-p":                      blockedStandalone, // non-interactive print mode
+	"--output-format":         blockedWithValue,  // stream-json protocol
+	"--stream-partial-output": blockedStandalone,
+	"--yolo":                  blockedStandalone, // auto-approval for autonomous operation
 }
 
 // buildCursorArgs assembles the argv for a one-shot cursor-agent invocation.
@@ -501,6 +565,7 @@ func buildCursorArgs(prompt string, opts ExecOptions, logger *slog.Logger) []str
 	args := []string{
 		"-p", prompt,
 		"--output-format", "stream-json",
+		"--stream-partial-output",
 		"--yolo",
 	}
 	if opts.Cwd != "" {
@@ -514,7 +579,7 @@ func buildCursorArgs(prompt string, opts ExecOptions, logger *slog.Logger) []str
 	if opts.ResumeSessionID != "" {
 		args = append(args, "--resume", opts.ResumeSessionID)
 	}
-	args = append(args, filterCustomArgs(opts.ExtraArgs, cursorBlockedArgs, logger)...)
-	args = append(args, filterCustomArgs(opts.CustomArgs, cursorBlockedArgs, logger)...)
+	args = append(args, filterSelectionArgs("cursor", opts.ExtraArgs, opts, cursorBlockedArgs, logger)...)
+	args = append(args, filterSelectionArgs("cursor", opts.CustomArgs, opts, cursorBlockedArgs, logger)...)
 	return args
 }

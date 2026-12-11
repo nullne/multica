@@ -133,6 +133,8 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		startTime := time.Now()
 		var output strings.Builder
 		var sessionID string
+		var resolvedModel string
+		stream := &partialStream{}
 		finalStatus := "completed"
 		var finalError string
 		usage := make(map[string]TokenUsage)
@@ -158,17 +160,30 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 				continue
 			}
 
+			if msg.ParentToolUseID != "" {
+				continue
+			}
 			switch msg.Type {
 			case "assistant":
-				b.handleAssistant(msg, msgCh, &output, usage)
+				b.handleAssistant(msg, msgCh, &output, usage, stream)
+				var content claudeMessageContent
+				if json.Unmarshal(msg.Message, &content) == nil {
+					recordModel(runCtx, msgCh, &resolvedModel, content.Model)
+				}
+			case "stream_event":
+				if model := stream.handleClaudeEvent(msg.Event, msgCh, &output); model != "" {
+					recordModel(runCtx, msgCh, &resolvedModel, model)
+				}
 			case "user":
 				b.handleUser(msg, msgCh)
 			case "system":
+				recordModel(runCtx, msgCh, &resolvedModel, msg.Model)
 				if msg.SessionID != "" {
 					sessionID = msg.SessionID
 				}
 				trySend(msgCh, Message{Type: MessageStatus, Status: "running", SessionID: sessionID})
 			case "result":
+				recordModel(runCtx, msgCh, &resolvedModel, msg.Model)
 				sessionID = msg.SessionID
 				if msg.ResultText != "" {
 					output.Reset()
@@ -243,19 +258,20 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 		}
 
 		resCh <- Result{
-			Status:     finalStatus,
-			Output:     output.String(),
-			Error:      finalError,
-			DurationMs: duration.Milliseconds(),
-			SessionID:  reportedSessionID,
-			Usage:      usage,
+			Status:        finalStatus,
+			Output:        output.String(),
+			Error:         finalError,
+			DurationMs:    duration.Milliseconds(),
+			SessionID:     reportedSessionID,
+			Usage:         usage,
+			ResolvedModel: resolvedModel,
 		}
 	}()
 
 	return &Session{Messages: msgCh, Result: resCh}, nil
 }
 
-func (b *claudeBackend) handleAssistant(msg claudeSDKMessage, ch chan<- Message, output *strings.Builder, usage map[string]TokenUsage) {
+func (b *claudeBackend) handleAssistant(msg claudeSDKMessage, ch chan<- Message, output *strings.Builder, usage map[string]TokenUsage, stream *partialStream) {
 	var content claudeMessageContent
 	if err := json.Unmarshal(msg.Message, &content); err != nil {
 		return
@@ -271,17 +287,20 @@ func (b *claudeBackend) handleAssistant(msg claudeSDKMessage, ch chan<- Message,
 		usage[content.Model] = u
 	}
 
-	for _, block := range content.Content {
+	for index, block := range content.Content {
+		text := block.Text
+		kind := MessageText
+		if block.Type == "thinking" {
+			text, kind = block.Thinking, MessageThinking
+		}
+		if stream != nil && (block.Type == "text" || block.Type == "thinking") {
+			text = stream.snapshot(stream.blockKey(content.ID, index, string(kind)), text)
+		}
 		switch block.Type {
 		case "text":
-			if block.Text != "" {
-				output.WriteString(block.Text)
-				trySend(ch, Message{Type: MessageText, Content: block.Text})
-			}
+			emitStreamContent(ch, output, MessageText, text)
 		case "thinking":
-			if block.Text != "" {
-				trySend(ch, Message{Type: MessageThinking, Content: block.Text})
-			}
+			emitStreamContent(ch, output, MessageThinking, text)
 		case "tool_use":
 			var input map[string]any
 			if block.Input != nil {
@@ -359,11 +378,13 @@ func (b *claudeBackend) handleControlRequest(msg claudeSDKMessage, stdin interfa
 // ── Claude SDK JSON types ──
 
 type claudeSDKMessage struct {
-	Type      string          `json:"type"`
-	Message   json.RawMessage `json:"message,omitempty"`
-	Subtype   string          `json:"subtype,omitempty"`
-	SessionID string          `json:"session_id,omitempty"`
-	Model     string          `json:"model,omitempty"`
+	Type            string          `json:"type"`
+	ParentToolUseID string          `json:"parent_tool_use_id,omitempty"`
+	Event           json.RawMessage `json:"event,omitempty"`
+	Message         json.RawMessage `json:"message,omitempty"`
+	Subtype         string          `json:"subtype,omitempty"`
+	SessionID       string          `json:"session_id,omitempty"`
+	Model           string          `json:"model,omitempty"`
 
 	// result fields
 	ResultText string                            `json:"result,omitempty"`
@@ -387,6 +408,7 @@ type claudeLogEntry struct {
 }
 
 type claudeMessageContent struct {
+	ID      string               `json:"id"`
 	Role    string               `json:"role"`
 	Model   string               `json:"model"`
 	Content []claudeContentBlock `json:"content"`
@@ -453,6 +475,7 @@ func claudeUsageHasTokens(input, output, cacheRead, cacheWrite int64) bool {
 }
 
 type claudeContentBlock struct {
+	Thinking  string          `json:"thinking,omitempty"`
 	Type      string          `json:"type"`
 	Text      string          `json:"text,omitempty"`
 	ID        string          `json:"id,omitempty"`
@@ -494,7 +517,8 @@ var claudeBlockedArgs = map[string]blockedArgMode{
 	// nevertheless writes it in custom_args we drop the duplicate and
 	// log a warning rather than letting the CLI receive two conflicting
 	// --effort values.
-	"--effort": blockedWithValue,
+	"--effort":                   blockedWithValue,
+	"--include-partial-messages": blockedStandalone,
 }
 
 func buildClaudeArgs(opts ExecOptions, logger *slog.Logger) []string {
@@ -503,6 +527,7 @@ func buildClaudeArgs(opts ExecOptions, logger *slog.Logger) []string {
 		"--output-format", "stream-json",
 		"--input-format", "stream-json",
 		"--verbose",
+		"--include-partial-messages",
 		"--strict-mcp-config",
 		"--permission-mode", "bypassPermissions",
 		// AskUserQuestion is Claude Code's built-in interactive question tool.
@@ -532,8 +557,8 @@ func buildClaudeArgs(opts ExecOptions, logger *slog.Logger) []string {
 	if opts.ResumeSessionID != "" {
 		args = append(args, "--resume", opts.ResumeSessionID)
 	}
-	args = append(args, filterCustomArgs(opts.ExtraArgs, claudeBlockedArgs, logger)...)
-	args = append(args, filterCustomArgs(opts.CustomArgs, claudeBlockedArgs, logger)...)
+	args = append(args, filterSelectionArgs("claude", opts.ExtraArgs, opts, claudeBlockedArgs, logger)...)
+	args = append(args, filterSelectionArgs("claude", opts.CustomArgs, opts, claudeBlockedArgs, logger)...)
 	return args
 }
 
@@ -685,7 +710,9 @@ func filterCustomArgs(args []string, blocked map[string]blockedArgMode, logger *
 		}
 		mode, isBlocked := blocked[flag]
 		if isBlocked {
-			logger.Warn("custom_args: blocked protocol-critical flag, skipping", "flag", flag)
+			if logger != nil {
+				logger.Warn("custom_args: blocked protocol-critical flag, skipping", "flag", flag)
+			}
 			if mode == blockedWithValue && !hasInlineValue {
 				// The next arg is the value for this flag — skip it too.
 				skip = true

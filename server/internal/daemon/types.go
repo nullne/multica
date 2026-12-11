@@ -76,4 +76,5 @@ type TaskResult struct {
 	WorkDir       string `json:"work_dir,omitempty"`   // working directory used during execution
 	Model         string `json:"model,omitempty"`
 	ThinkingLevel string `json:"thinking_level,omitempty"`
+	ResolvedModel string `json:"resolved_model,omitempty"`
 }

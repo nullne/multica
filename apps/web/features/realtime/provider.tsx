@@ -5,7 +5,6 @@ import {
   useContext,
   useEffect,
   useState,
-  useRef,
   useCallback,
   type ReactNode,
 } from "react";
@@ -35,7 +34,6 @@ export function WSProvider({ children }: { children: ReactNode }) {
   const user = useAuthStore((s) => s.user);
   const workspace = useWorkspaceStore((s) => s.workspace);
   const [wsClient, setWsClient] = useState<WSClient | null>(null);
-  const wsRef = useRef<WSClient | null>(null);
 
   useEffect(() => {
     if (!user || !workspace) return;
@@ -46,13 +44,11 @@ export function WSProvider({ children }: { children: ReactNode }) {
     const ws = new WSClient(WS_URL, { logger: createLogger("ws") });
     // Pass a getter so reconnects use the freshest token after a silent refresh.
     ws.setAuth(() => localStorage.getItem("multica_token"), workspace.id);
-    wsRef.current = ws;
     setWsClient(ws);
     ws.connect();
 
     return () => {
       ws.disconnect();
-      wsRef.current = null;
       setWsClient(null);
     };
   }, [user, workspace]);
@@ -62,20 +58,18 @@ export function WSProvider({ children }: { children: ReactNode }) {
 
   const subscribe = useCallback(
     (event: WSEventType, handler: EventHandler) => {
-      const ws = wsRef.current;
-      if (!ws) return () => {};
-      return ws.on(event, handler);
+      if (!wsClient) return () => {};
+      return wsClient.on(event, handler);
     },
-    [],
+    [wsClient],
   );
 
   const onReconnectCb = useCallback(
     (callback: () => void) => {
-      const ws = wsRef.current;
-      if (!ws) return () => {};
-      return ws.onReconnect(callback);
+      if (!wsClient) return () => {};
+      return wsClient.onReconnect(callback);
     },
-    [],
+    [wsClient],
   );
 
   return (

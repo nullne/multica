@@ -24,13 +24,17 @@ type AgentModelConfig struct {
 	ThinkingLevel string `json:"thinking_level,omitempty"`
 }
 
-// validateModelConfig checks the thinking_level tokens against each
-// provider's known vocabulary. Model IDs are deliberately not validated
+// validateModelConfig checks provider identity and native thinking tokens.
+// Dynamic catalogs accept safe tokens for exact daemon-side validation.
+// Model IDs are deliberately not validated
 // against a catalog: the UI offers discovered models but allows manual
 // entry, and the daemon passes unknown IDs through to the CLI which
 // rejects them with a real error message.
 func validateModelConfig(mc map[string]AgentModelConfig) string {
 	for provider, cfg := range mc {
+		if !agentpkg.ModelSelectionSupported(provider) {
+			return "unknown provider " + provider + " in model_config"
+		}
 		if !agentpkg.IsKnownThinkingValue(provider, cfg.ThinkingLevel) {
 			return "invalid thinking_level " + cfg.ThinkingLevel + " for provider " + provider
 		}
@@ -138,6 +142,7 @@ type AgentTaskResponse struct {
 	Provider         *string        `json:"provider,omitempty"`
 	Model            *string        `json:"model,omitempty"`
 	ThinkingLevel    *string        `json:"thinking_level,omitempty"`
+	ResolvedModel    *string        `json:"resolved_model,omitempty"`
 	Status           string         `json:"status"`
 	Priority         int32          `json:"priority"`
 	DispatchedAt     *string        `json:"dispatched_at"`
@@ -188,6 +193,7 @@ func taskToResponse(t db.AgentTaskQueue) AgentTaskResponse {
 		Provider:         textToPtr(t.Provider),
 		Model:            textToPtr(t.Model),
 		ThinkingLevel:    textToPtr(t.ThinkingLevel),
+		ResolvedModel:    textToPtr(t.ResolvedModel),
 		Status:           t.Status,
 		Priority:         t.Priority,
 		DispatchedAt:     timestampToPtr(t.DispatchedAt),

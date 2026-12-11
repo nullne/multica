@@ -10,14 +10,13 @@ import { Switch } from "@/components/ui/switch";
 import { toast } from "sonner";
 import { useWorkspaceStore } from "@/features/workspace";
 import { api } from "@/shared/api";
+import { CODE_AGENT_PROVIDERS } from "@/shared/agent-config";
 import type { ProviderConfig, ProviderValidationResult, WorkspaceProviderSettings } from "@/shared/types";
 
-const PROVIDERS = [
-  { key: "claude", label: "Claude Code", envHint: "ANTHROPIC_API_KEY" },
-  { key: "codex", label: "Codex", envHint: "OPENAI_API_KEY" },
-  { key: "opencode", label: "OpenCode", envHint: "OPENAI_API_KEY" },
-  { key: "cursor", label: "Cursor", envHint: "" },
-] as const;
+const PROVIDERS = CODE_AGENT_PROVIDERS.map((provider) => ({
+  ...provider,
+  envHint: provider.key === "claude" ? "ANTHROPIC_API_KEY" : provider.key === "cursor" ? "" : "OPENAI_API_KEY",
+}));
 
 const emptyConfig = (): ProviderConfig => ({
   enabled: false,

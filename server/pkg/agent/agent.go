@@ -37,8 +37,8 @@ type ExecOptions struct {
 	// medium|high|xhigh", OpenCode's model variant names). Empty means
 	// "use the runtime/model default" — every backend that consumes this
 	// skips its --effort / reasoning_effort injection so the upstream
-	// CLI's own default applies. Backends that don't support the concept
-	// ignore the field rather than fail.
+	// CLI's own default applies. Cursor rejects independent effort overrides;
+	// its thinking variants are part of the model ID.
 	ThinkingLevel string
 }
 
@@ -79,15 +79,16 @@ const (
 
 // Message is a unified event emitted by an agent during execution.
 type Message struct {
-	Type      MessageType
-	Content   string         // text content (Text, Error, Log)
-	Tool      string         // tool name (ToolUse, ToolResult)
-	CallID    string         // tool call ID (ToolUse, ToolResult)
-	Input     map[string]any // tool input (ToolUse)
-	Output    string         // tool output (ToolResult)
-	Status    string         // agent status string (Status)
-	Level     string         // log level (Log)
-	SessionID string         // backend session id (Status), for early resume-pointer pinning
+	Type          MessageType
+	Content       string         // text content (Text, Error, Log)
+	Tool          string         // tool name (ToolUse, ToolResult)
+	CallID        string         // tool call ID (ToolUse, ToolResult)
+	Input         map[string]any // tool input (ToolUse)
+	Output        string         // tool output (ToolResult)
+	Status        string         // agent status string (Status)
+	Level         string         // log level (Log)
+	SessionID     string         // backend session id (Status), for early resume-pointer pinning
+	ResolvedModel string         // current model explicitly confirmed by the provider
 }
 
 // TokenUsage tracks token consumption for a single model.
@@ -100,12 +101,13 @@ type TokenUsage struct {
 
 // Result is the final outcome after an agent session completes.
 type Result struct {
-	Status     string // "completed", "failed", "aborted", "timeout"
-	Output     string // accumulated text output
-	Error      string // error message if failed
-	DurationMs int64
-	SessionID  string
-	Usage      map[string]TokenUsage // keyed by model name
+	Status        string // "completed", "failed", "aborted", "timeout"
+	Output        string // accumulated text output
+	Error         string // error message if failed
+	DurationMs    int64
+	SessionID     string
+	ResolvedModel string                // only a model explicitly reported by the provider
+	Usage         map[string]TokenUsage // keyed by model name
 }
 
 // Config configures a Backend instance.
@@ -122,18 +124,11 @@ func New(agentType string, cfg Config) (Backend, error) {
 		cfg.Logger = slog.Default()
 	}
 
-	switch agentType {
-	case "claude":
-		return &claudeBackend{cfg: cfg}, nil
-	case "codex":
-		return &codexBackend{cfg: cfg}, nil
-	case "opencode":
-		return &opencodeBackend{cfg: cfg}, nil
-	case "cursor":
-		return &cursorBackend{cfg: cfg}, nil
-	default:
+	provider, ok := providerDefinitionFor(agentType)
+	if !ok {
 		return nil, fmt.Errorf("unknown agent type: %q (supported: claude, codex, opencode, cursor)", agentType)
 	}
+	return provider.newBackend(cfg), nil
 }
 
 // DetectVersion runs the agent CLI with --version and returns the output.

@@ -87,6 +87,7 @@ type AgentTaskQueue struct {
 	Provider         pgtype.Text        `json:"provider"`
 	Model            pgtype.Text        `json:"model"`
 	ThinkingLevel    pgtype.Text        `json:"thinking_level"`
+	ResolvedModel    pgtype.Text        `json:"resolved_model"`
 }
 
 type Attachment struct {

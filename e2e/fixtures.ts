@@ -18,11 +18,20 @@ interface TestWorkspace {
   slug: string;
 }
 
+export interface TestAgent {
+  id: string;
+  name: string;
+  providers: string[];
+  model_config: Record<string, { model?: string; thinking_level?: string }>;
+}
+
 export class TestApiClient {
   private token: string | null = null;
   private workspaceId: string | null = null;
   private email: string | null = null;
   private createdIssueIds: string[] = [];
+  private createdAgentIds: string[] = [];
+  private createdRuntimeIds: string[] = [];
 
   async login(email: string, name: string) {
     this.email = email;
@@ -123,7 +132,83 @@ export class TestApiClient {
     await this.authedFetch(`/api/issues/${id}`, { method: "DELETE" });
   }
 
-  /** Clean up all issues created during this test. */
+  async createAgent(name: string, opts?: Record<string, unknown>): Promise<TestAgent> {
+    const res = await this.authedFetch("/api/agents", {
+      method: "POST",
+      body: JSON.stringify({ name, providers: ["claude"], ...opts }),
+    });
+    if (!res.ok) throw new Error(`Failed to create agent: ${res.status} ${await res.text()}`);
+    const agent = await res.json() as TestAgent;
+    this.trackAgent(agent.id);
+    return agent;
+  }
+
+  /** Track UI-created agents as well as agents created by this client. */
+  trackAgent(id: string) {
+    if (!this.createdAgentIds.includes(id)) this.createdAgentIds.push(id);
+  }
+
+  async getAgent(id: string): Promise<TestAgent> {
+    const res = await this.authedFetch(`/api/agents/${id}`);
+    if (!res.ok) throw new Error(`Failed to get agent: ${res.status}`);
+    return res.json();
+  }
+
+  async updateAgent(id: string, data: Record<string, unknown>): Promise<TestAgent> {
+    const res = await this.authedFetch(`/api/agents/${id}`, { method: "PUT", body: JSON.stringify(data) });
+    if (!res.ok) throw new Error(`Failed to update agent: ${res.status} ${await res.text()}`);
+    return res.json();
+  }
+
+  async createCompletedAgentTask(agentId: string, issueId: string, snapshot: {
+    provider: string; model?: string | null; thinking_level?: string | null; resolved_model?: string | null;
+  }): Promise<{ id: string }> {
+    return this.createAgentTask(agentId, issueId, { ...snapshot, status: "completed" });
+  }
+
+  /** Seed running/completed tasks only on an offline runtime; never launch or claim a CLI. */
+  async createAgentTask(agentId: string, issueId: string, snapshot: {
+    provider: string; status: "running" | "completed"; model?: string | null; thinking_level?: string | null; resolved_model?: string | null;
+  }): Promise<{ id: string }> {
+    const client = new pg.Client(DATABASE_URL);
+    await client.connect();
+    try {
+      const runtime = await client.query<{ id: string }>(
+        `INSERT INTO agent_runtime (workspace_id, name, runtime_mode, provider, status)
+         VALUES ($1, 'E2E offline fixture', 'local', $2, 'offline') RETURNING id`,
+        [this.workspaceId, snapshot.provider],
+      );
+      const runtimeId = runtime.rows[0]!.id;
+      this.createdRuntimeIds.push(runtimeId);
+      const task = await client.query<{ id: string }>(
+        `INSERT INTO agent_task_queue
+         (agent_id, issue_id, runtime_id, status, provider, model, thinking_level, resolved_model, started_at, completed_at)
+         VALUES ($1, $2, $3, $8, $4, $5, $6, $7, now() - interval '1 second', CASE WHEN $8 = 'completed' THEN now() ELSE NULL END) RETURNING id`,
+        [agentId, issueId, runtimeId, snapshot.provider, snapshot.model ?? null, snapshot.thinking_level ?? null, snapshot.resolved_model ?? null, snapshot.status],
+      );
+      return task.rows[0]!;
+    } finally {
+      await client.end();
+    }
+  }
+
+  async reportTaskResolvedModel(taskId: string, resolvedModel: string) {
+    const res = await this.authedFetch(`/api/daemon/tasks/${taskId}/metadata`, {
+      method: "POST", body: JSON.stringify({ resolved_model: resolvedModel }),
+    });
+    if (!res.ok) throw new Error(`Failed to report task model: ${res.status} ${await res.text()}`);
+    return res.json() as Promise<{ model: string | null; thinking_level: string | null; resolved_model: string | null }>;
+  }
+
+  async finishAgentTask(taskId: string, status: "completed" | "failed") {
+    const res = await this.authedFetch(`/api/daemon/tasks/${taskId}/${status === "completed" ? "complete" : "fail"}`, {
+      method: "POST", body: JSON.stringify(status === "completed" ? { output: "fixture done" } : { error: "fixture failed" }),
+    });
+    if (!res.ok) throw new Error(`Failed to finish task: ${res.status} ${await res.text()}`);
+    return res.json() as Promise<{ model: string | null; thinking_level: string | null; resolved_model: string | null }>;
+  }
+
+  /** Clean up all data created during this test. */
   async cleanup() {
     for (const id of this.createdIssueIds) {
       try {
@@ -133,6 +218,19 @@ export class TestApiClient {
       }
     }
     this.createdIssueIds = [];
+    if (this.createdAgentIds.length || this.createdRuntimeIds.length) {
+      const client = new pg.Client(DATABASE_URL);
+      await client.connect();
+      try {
+        // No hard-delete API exists for agents. Delete only tracked test fixtures.
+        await client.query("DELETE FROM agent WHERE id = ANY($1::uuid[])", [this.createdAgentIds]);
+        await client.query("DELETE FROM agent_runtime WHERE id = ANY($1::uuid[])", [this.createdRuntimeIds]);
+        this.createdAgentIds = [];
+        this.createdRuntimeIds = [];
+      } finally {
+        await client.end();
+      }
+    }
   }
 
   getToken() {

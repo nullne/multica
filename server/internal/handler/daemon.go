@@ -462,8 +462,10 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 
 	// Look up the runtime to get the provider for API key injection.
 	var runtimeProvider string
+	var runtimeDaemon pgtype.UUID
 	if rt, err := h.Queries.GetAgentRuntime(r.Context(), task.RuntimeID); err == nil {
 		runtimeProvider = rt.Provider
+		runtimeDaemon = rt.DaemonRef
 	}
 
 	// Resolve the agent's model selection for this task's provider. The
@@ -508,11 +510,12 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Look up the prior session for this (agent, issue) pair so the daemon
-	// can resume the Claude Code conversation context.
+	// Sessions and workdirs belong to a provider on a specific daemon.
 	if prior, err := h.Queries.GetLastTaskSession(r.Context(), db.GetLastTaskSessionParams{
-		AgentID: task.AgentID,
-		IssueID: task.IssueID,
+		AgentID:   task.AgentID,
+		IssueID:   task.IssueID,
+		Provider:  pgtype.Text{String: runtimeProvider, Valid: runtimeProvider != ""},
+		DaemonRef: runtimeDaemon,
 	}); err == nil && prior.SessionID.Valid {
 		resp.PriorSessionID = prior.SessionID.String
 		if prior.WorkDir.Valid {
@@ -597,8 +600,7 @@ type TaskCompleteRequest struct {
 	Output        string `json:"output"`
 	SessionID     string `json:"session_id"` // Claude session ID for future resumption
 	WorkDir       string `json:"work_dir"`   // working directory used during execution
-	Model         string `json:"model"`
-	ThinkingLevel string `json:"thinking_level"`
+	ResolvedModel string `json:"resolved_model"`
 }
 
 func (h *Handler) CompleteTask(w http.ResponseWriter, r *http.Request) {
@@ -611,7 +613,7 @@ func (h *Handler) CompleteTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result, _ := json.Marshal(req)
-	task, err := h.TaskService.CompleteTask(r.Context(), parseUUID(taskID), result, req.SessionID, req.WorkDir, req.Model, req.ThinkingLevel)
+	task, err := h.TaskService.CompleteTask(r.Context(), parseUUID(taskID), result, req.SessionID, req.WorkDir, req.ResolvedModel)
 	if err != nil {
 		slog.Warn("complete task failed", "task_id", taskID, "error", err)
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -625,9 +627,17 @@ func (h *Handler) CompleteTask(w http.ResponseWriter, r *http.Request) {
 // ReportTaskExecutionMetadata snapshots the model settings the daemon resolved
 // immediately before launching the provider CLI.
 type TaskExecutionMetadataRequest struct {
-	Provider      string `json:"provider"`
-	Model         string `json:"model"`
-	ThinkingLevel string `json:"thinking_level"`
+	Provider      *string `json:"provider"`
+	Model         *string `json:"model"`
+	ThinkingLevel *string `json:"thinking_level"`
+	ResolvedModel *string `json:"resolved_model"`
+}
+
+func metadataText(value *string) pgtype.Text {
+	if value == nil {
+		return pgtype.Text{}
+	}
+	return pgtype.Text{String: *value, Valid: true}
 }
 
 func (h *Handler) ReportTaskExecutionMetadata(w http.ResponseWriter, r *http.Request) {
@@ -641,9 +651,10 @@ func (h *Handler) ReportTaskExecutionMetadata(w http.ResponseWriter, r *http.Req
 
 	task, err := h.Queries.SetAgentTaskExecutionMetadata(r.Context(), db.SetAgentTaskExecutionMetadataParams{
 		ID:            parseUUID(taskID),
-		Provider:      pgtype.Text{String: req.Provider, Valid: req.Provider != ""},
-		Model:         pgtype.Text{String: req.Model, Valid: req.Model != ""},
-		ThinkingLevel: pgtype.Text{String: req.ThinkingLevel, Valid: req.ThinkingLevel != ""},
+		Provider:      metadataText(req.Provider),
+		Model:         metadataText(req.Model),
+		ThinkingLevel: metadataText(req.ThinkingLevel),
+		ResolvedModel: metadataText(req.ResolvedModel),
 	})
 	if err != nil {
 		slog.Warn("task execution metadata update failed", "task_id", taskID, "error", err)
@@ -651,6 +662,16 @@ func (h *Handler) ReportTaskExecutionMetadata(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	if issue, err := h.Queries.GetIssue(r.Context(), task.IssueID); err == nil {
+		h.publish(protocol.EventTaskMetadata, uuidToString(issue.WorkspaceID), "system", "", protocol.TaskMetadataPayload{
+			TaskID:        uuidToString(task.ID),
+			IssueID:       uuidToString(task.IssueID),
+			Provider:      task.Provider.String,
+			Model:         task.Model.String,
+			ThinkingLevel: task.ThinkingLevel.String,
+			ResolvedModel: textToPtr(task.ResolvedModel),
+		})
+	}
 	writeJSON(w, http.StatusOK, taskToResponse(task))
 }
 

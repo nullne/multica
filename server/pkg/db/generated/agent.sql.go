@@ -55,7 +55,7 @@ const cancelAgentTask = `-- name: CancelAgentTask :one
 UPDATE agent_task_queue
 SET status = 'cancelled', completed_at = now()
 WHERE id = $1 AND status IN ('queued', 'dispatched', 'running')
-RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level
+RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level, resolved_model
 `
 
 func (q *Queries) CancelAgentTask(ctx context.Context, id pgtype.UUID) (AgentTaskQueue, error) {
@@ -82,6 +82,7 @@ func (q *Queries) CancelAgentTask(ctx context.Context, id pgtype.UUID) (AgentTas
 		&i.Provider,
 		&i.Model,
 		&i.ThinkingLevel,
+		&i.ResolvedModel,
 	)
 	return i, err
 }
@@ -128,7 +129,7 @@ WHERE id = (
     LIMIT 1
     FOR UPDATE SKIP LOCKED
 )
-RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level
+RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level, resolved_model
 `
 
 // Claims the next queued task for an agent, enforcing per-issue serialization and
@@ -159,6 +160,7 @@ func (q *Queries) ClaimAgentTask(ctx context.Context, agentID pgtype.UUID) (Agen
 		&i.Provider,
 		&i.Model,
 		&i.ThinkingLevel,
+		&i.ResolvedModel,
 	)
 	return i, err
 }
@@ -170,10 +172,9 @@ SET status = 'completed',
     result = $2,
     session_id = $3,
     work_dir = $4,
-    model = COALESCE($5, model),
-    thinking_level = COALESCE($6, thinking_level)
+    resolved_model = COALESCE($5, resolved_model)
 WHERE id = $1 AND status = 'running'
-RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level
+RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level, resolved_model
 `
 
 type CompleteAgentTaskParams struct {
@@ -181,8 +182,7 @@ type CompleteAgentTaskParams struct {
 	Result        []byte      `json:"result"`
 	SessionID     pgtype.Text `json:"session_id"`
 	WorkDir       pgtype.Text `json:"work_dir"`
-	Model         pgtype.Text `json:"model"`
-	ThinkingLevel pgtype.Text `json:"thinking_level"`
+	ResolvedModel pgtype.Text `json:"resolved_model"`
 }
 
 func (q *Queries) CompleteAgentTask(ctx context.Context, arg CompleteAgentTaskParams) (AgentTaskQueue, error) {
@@ -191,8 +191,7 @@ func (q *Queries) CompleteAgentTask(ctx context.Context, arg CompleteAgentTaskPa
 		arg.Result,
 		arg.SessionID,
 		arg.WorkDir,
-		arg.Model,
-		arg.ThinkingLevel,
+		arg.ResolvedModel,
 	)
 	var i AgentTaskQueue
 	err := row.Scan(
@@ -216,6 +215,7 @@ func (q *Queries) CompleteAgentTask(ctx context.Context, arg CompleteAgentTaskPa
 		&i.Provider,
 		&i.Model,
 		&i.ThinkingLevel,
+		&i.ResolvedModel,
 	)
 	return i, err
 }
@@ -306,7 +306,7 @@ func (q *Queries) CreateAgent(ctx context.Context, arg CreateAgentParams) (Agent
 const createAgentTask = `-- name: CreateAgentTask :one
 INSERT INTO agent_task_queue (agent_id, runtime_id, issue_id, status, priority, trigger_comment_id, context, provider)
 VALUES ($1, $2, $3, 'queued', $4, $5, $6, $7)
-RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level
+RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level, resolved_model
 `
 
 type CreateAgentTaskParams struct {
@@ -351,6 +351,7 @@ func (q *Queries) CreateAgentTask(ctx context.Context, arg CreateAgentTaskParams
 		&i.Provider,
 		&i.Model,
 		&i.ThinkingLevel,
+		&i.ResolvedModel,
 	)
 	return i, err
 }
@@ -359,7 +360,7 @@ const failAgentTask = `-- name: FailAgentTask :one
 UPDATE agent_task_queue
 SET status = 'failed', completed_at = now(), error = $2
 WHERE id = $1 AND status IN ('dispatched', 'running')
-RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level
+RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level, resolved_model
 `
 
 type FailAgentTaskParams struct {
@@ -391,6 +392,7 @@ func (q *Queries) FailAgentTask(ctx context.Context, arg FailAgentTaskParams) (A
 		&i.Provider,
 		&i.Model,
 		&i.ThinkingLevel,
+		&i.ResolvedModel,
 	)
 	return i, err
 }
@@ -511,7 +513,7 @@ func (q *Queries) GetAgentInWorkspace(ctx context.Context, arg GetAgentInWorkspa
 }
 
 const getAgentTask = `-- name: GetAgentTask :one
-SELECT id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level FROM agent_task_queue
+SELECT id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level, resolved_model FROM agent_task_queue
 WHERE id = $1
 `
 
@@ -539,20 +541,27 @@ func (q *Queries) GetAgentTask(ctx context.Context, id pgtype.UUID) (AgentTaskQu
 		&i.Provider,
 		&i.Model,
 		&i.ThinkingLevel,
+		&i.ResolvedModel,
 	)
 	return i, err
 }
 
 const getLastTaskSession = `-- name: GetLastTaskSession :one
-SELECT session_id, work_dir FROM agent_task_queue
-WHERE agent_id = $1 AND issue_id = $2 AND status = 'completed' AND session_id IS NOT NULL
-ORDER BY completed_at DESC
+SELECT task.session_id, task.work_dir
+FROM agent_task_queue task
+JOIN agent_runtime runtime ON runtime.id = task.runtime_id
+WHERE task.agent_id = $1 AND task.issue_id = $2
+  AND task.provider = $3 AND runtime.daemon_ref = $4
+  AND task.status = 'completed' AND task.session_id IS NOT NULL
+ORDER BY task.completed_at DESC
 LIMIT 1
 `
 
 type GetLastTaskSessionParams struct {
-	AgentID pgtype.UUID `json:"agent_id"`
-	IssueID pgtype.UUID `json:"issue_id"`
+	AgentID   pgtype.UUID `json:"agent_id"`
+	IssueID   pgtype.UUID `json:"issue_id"`
+	Provider  pgtype.Text `json:"provider"`
+	DaemonRef pgtype.UUID `json:"daemon_ref"`
 }
 
 type GetLastTaskSessionRow struct {
@@ -560,10 +569,14 @@ type GetLastTaskSessionRow struct {
 	WorkDir   pgtype.Text `json:"work_dir"`
 }
 
-// Returns the session_id and work_dir from the most recent completed task
-// for a given (agent_id, issue_id) pair, used for session resumption.
+// Resume only sessions created by the same provider on the same daemon.
 func (q *Queries) GetLastTaskSession(ctx context.Context, arg GetLastTaskSessionParams) (GetLastTaskSessionRow, error) {
-	row := q.db.QueryRow(ctx, getLastTaskSession, arg.AgentID, arg.IssueID)
+	row := q.db.QueryRow(ctx, getLastTaskSession,
+		arg.AgentID,
+		arg.IssueID,
+		arg.Provider,
+		arg.DaemonRef,
+	)
 	var i GetLastTaskSessionRow
 	err := row.Scan(&i.SessionID, &i.WorkDir)
 	return i, err
@@ -618,7 +631,7 @@ func (q *Queries) HasPendingTaskForIssueAndAgent(ctx context.Context, arg HasPen
 }
 
 const listActiveTasksByIssue = `-- name: ListActiveTasksByIssue :many
-SELECT id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level FROM agent_task_queue
+SELECT id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level, resolved_model FROM agent_task_queue
 WHERE issue_id = $1 AND status IN ('dispatched', 'running')
 ORDER BY created_at DESC
 `
@@ -653,6 +666,7 @@ func (q *Queries) ListActiveTasksByIssue(ctx context.Context, issueID pgtype.UUI
 			&i.Provider,
 			&i.Model,
 			&i.ThinkingLevel,
+			&i.ResolvedModel,
 		); err != nil {
 			return nil, err
 		}
@@ -665,7 +679,7 @@ func (q *Queries) ListActiveTasksByIssue(ctx context.Context, issueID pgtype.UUI
 }
 
 const listActiveTasksByWorkspace = `-- name: ListActiveTasksByWorkspace :many
-SELECT atq.id, atq.agent_id, atq.issue_id, atq.status, atq.priority, atq.dispatched_at, atq.started_at, atq.completed_at, atq.result, atq.error, atq.created_at, atq.context, atq.runtime_id, atq.session_id, atq.work_dir, atq.trigger_comment_id, atq.result_comment_id, atq.provider, atq.model, atq.thinking_level FROM agent_task_queue atq
+SELECT atq.id, atq.agent_id, atq.issue_id, atq.status, atq.priority, atq.dispatched_at, atq.started_at, atq.completed_at, atq.result, atq.error, atq.created_at, atq.context, atq.runtime_id, atq.session_id, atq.work_dir, atq.trigger_comment_id, atq.result_comment_id, atq.provider, atq.model, atq.thinking_level, atq.resolved_model FROM agent_task_queue atq
 JOIN issue i ON atq.issue_id = i.id
 WHERE i.workspace_id = $1 AND atq.status IN ('queued', 'dispatched', 'running')
 ORDER BY atq.created_at DESC
@@ -701,6 +715,7 @@ func (q *Queries) ListActiveTasksByWorkspace(ctx context.Context, workspaceID pg
 			&i.Provider,
 			&i.Model,
 			&i.ThinkingLevel,
+			&i.ResolvedModel,
 		); err != nil {
 			return nil, err
 		}
@@ -713,7 +728,7 @@ func (q *Queries) ListActiveTasksByWorkspace(ctx context.Context, workspaceID pg
 }
 
 const listAgentTasks = `-- name: ListAgentTasks :many
-SELECT id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level FROM agent_task_queue
+SELECT id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level, resolved_model FROM agent_task_queue
 WHERE agent_id = $1
 ORDER BY created_at DESC
 `
@@ -748,6 +763,7 @@ func (q *Queries) ListAgentTasks(ctx context.Context, agentID pgtype.UUID) ([]Ag
 			&i.Provider,
 			&i.Model,
 			&i.ThinkingLevel,
+			&i.ResolvedModel,
 		); err != nil {
 			return nil, err
 		}
@@ -856,7 +872,7 @@ func (q *Queries) ListAllAgents(ctx context.Context, workspaceID pgtype.UUID) ([
 }
 
 const listPendingTasksByRuntime = `-- name: ListPendingTasksByRuntime :many
-SELECT id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level FROM agent_task_queue
+SELECT id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level, resolved_model FROM agent_task_queue
 WHERE runtime_id = $1 AND status IN ('queued', 'dispatched')
 ORDER BY priority DESC, created_at ASC
 `
@@ -891,6 +907,7 @@ func (q *Queries) ListPendingTasksByRuntime(ctx context.Context, runtimeID pgtyp
 			&i.Provider,
 			&i.Model,
 			&i.ThinkingLevel,
+			&i.ResolvedModel,
 		); err != nil {
 			return nil, err
 		}
@@ -903,7 +920,7 @@ func (q *Queries) ListPendingTasksByRuntime(ctx context.Context, runtimeID pgtyp
 }
 
 const listTasksByIssue = `-- name: ListTasksByIssue :many
-SELECT id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level FROM agent_task_queue
+SELECT id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level, resolved_model FROM agent_task_queue
 WHERE issue_id = $1
 ORDER BY created_at DESC
 `
@@ -938,6 +955,7 @@ func (q *Queries) ListTasksByIssue(ctx context.Context, issueID pgtype.UUID) ([]
 			&i.Provider,
 			&i.Model,
 			&i.ThinkingLevel,
+			&i.ResolvedModel,
 		); err != nil {
 			return nil, err
 		}
@@ -988,9 +1006,16 @@ const setAgentTaskExecutionMetadata = `-- name: SetAgentTaskExecutionMetadata :o
 UPDATE agent_task_queue
 SET provider = COALESCE($2, provider),
     model = COALESCE($3, model),
-    thinking_level = COALESCE($4, thinking_level)
-WHERE id = $1 AND status IN ('queued', 'dispatched', 'running')
-RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level
+    thinking_level = COALESCE($4, thinking_level),
+    resolved_model = COALESCE($5, resolved_model)
+WHERE id = $1 AND (
+    status IN ('queued', 'dispatched', 'running')
+    OR (status = 'cancelled'
+        AND $2::text IS NULL
+        AND $3::text IS NULL
+        AND $4::text IS NULL)
+)
+RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level, resolved_model
 `
 
 type SetAgentTaskExecutionMetadataParams struct {
@@ -998,6 +1023,7 @@ type SetAgentTaskExecutionMetadataParams struct {
 	Provider      pgtype.Text `json:"provider"`
 	Model         pgtype.Text `json:"model"`
 	ThinkingLevel pgtype.Text `json:"thinking_level"`
+	ResolvedModel pgtype.Text `json:"resolved_model"`
 }
 
 func (q *Queries) SetAgentTaskExecutionMetadata(ctx context.Context, arg SetAgentTaskExecutionMetadataParams) (AgentTaskQueue, error) {
@@ -1006,6 +1032,7 @@ func (q *Queries) SetAgentTaskExecutionMetadata(ctx context.Context, arg SetAgen
 		arg.Provider,
 		arg.Model,
 		arg.ThinkingLevel,
+		arg.ResolvedModel,
 	)
 	var i AgentTaskQueue
 	err := row.Scan(
@@ -1029,6 +1056,7 @@ func (q *Queries) SetAgentTaskExecutionMetadata(ctx context.Context, arg SetAgen
 		&i.Provider,
 		&i.Model,
 		&i.ThinkingLevel,
+		&i.ResolvedModel,
 	)
 	return i, err
 }
@@ -1037,7 +1065,7 @@ const setAgentTaskResultComment = `-- name: SetAgentTaskResultComment :one
 UPDATE agent_task_queue
 SET result_comment_id = $2
 WHERE id = $1 AND result_comment_id IS NULL
-RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level
+RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level, resolved_model
 `
 
 type SetAgentTaskResultCommentParams struct {
@@ -1072,6 +1100,7 @@ func (q *Queries) SetAgentTaskResultComment(ctx context.Context, arg SetAgentTas
 		&i.Provider,
 		&i.Model,
 		&i.ThinkingLevel,
+		&i.ResolvedModel,
 	)
 	return i, err
 }
@@ -1080,7 +1109,7 @@ const startAgentTask = `-- name: StartAgentTask :one
 UPDATE agent_task_queue
 SET status = 'running', started_at = now()
 WHERE id = $1 AND status = 'dispatched'
-RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level
+RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, result_comment_id, provider, model, thinking_level, resolved_model
 `
 
 func (q *Queries) StartAgentTask(ctx context.Context, id pgtype.UUID) (AgentTaskQueue, error) {
@@ -1107,6 +1136,7 @@ func (q *Queries) StartAgentTask(ctx context.Context, id pgtype.UUID) (AgentTask
 		&i.Provider,
 		&i.Model,
 		&i.ThinkingLevel,
+		&i.ResolvedModel,
 	)
 	return i, err
 }

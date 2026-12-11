@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { useDefaultLayout } from "react-resizable-panels";
 import {
   Bot,
@@ -75,11 +75,14 @@ import { Label } from "@/components/ui/label";
 import { toast } from "sonner";
 import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/shared/api";
+import { CODE_AGENT_PROVIDERS, formatAgentModelConfig, formatTaskRunModelLabel, normalizeAgentModelConfig, providerLabel } from "@/shared/agent-config";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useAuthStore } from "@/features/auth";
 import { useWorkspaceStore } from "@/features/workspace";
 import { useIssueStore } from "@/features/issues";
 import { ModelPicker, useRuntimeStore } from "@/features/runtimes";
+import { useWSEvent } from "@/features/realtime";
+import type { TaskMetadataPayload } from "@/shared/types";
 import { ActorAvatar } from "@/components/common/actor-avatar";
 import { useFileUpload } from "@/shared/hooks/use-file-upload";
 import { cn } from "@/lib/utils";
@@ -116,12 +119,7 @@ function generateId(): string {
 // Create Agent Dialog
 // ---------------------------------------------------------------------------
 
-const SUPPORTED_PROVIDERS = [
-  { key: "claude", label: "Claude Code" },
-  { key: "codex", label: "Codex" },
-  { key: "opencode", label: "OpenCode" },
-  { key: "cursor", label: "Cursor" },
-] as const;
+const SUPPORTED_PROVIDERS = CODE_AGENT_PROVIDERS;
 
 function CreateAgentDialog({
   onClose,
@@ -141,14 +139,7 @@ function CreateAgentDialog({
     if (!name.trim() || selectedProviders.length === 0) return;
     setCreating(true);
     try {
-      // Only include model selections for providers that are still selected.
-      const effectiveModelConfig: Record<string, AgentModelConfig> = {};
-      for (const provider of selectedProviders) {
-        const cfg = modelConfig[provider];
-        if (cfg && (cfg.model || cfg.thinking_level)) {
-          effectiveModelConfig[provider] = cfg;
-        }
-      }
+      const effectiveModelConfig = normalizeAgentModelConfig(selectedProviders, modelConfig);
       await onCreate({
         name: name.trim(),
         description: description.trim(),
@@ -169,7 +160,7 @@ function CreateAgentDialog({
 
   return (
     <Dialog open onOpenChange={(v) => { if (!v) onClose(); }}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-md">
         <DialogHeader>
           <DialogTitle>Create Agent</DialogTitle>
           <DialogDescription>
@@ -211,13 +202,13 @@ function CreateAgentDialog({
                   <button
                     key={p.key}
                     type="button"
-                    onClick={() =>
-                      setSelectedProviders((prev) =>
-                        selected
-                          ? prev.filter((k) => k !== p.key)
-                          : [...prev, p.key],
-                      )
-                    }
+                    onClick={() => {
+                      const next = selected
+                        ? selectedProviders.filter((key) => key !== p.key)
+                        : [...selectedProviders, p.key];
+                      setSelectedProviders(next);
+                      setModelConfig((previous) => normalizeAgentModelConfig(next, previous));
+                    }}
                     className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-sm transition-colors ${
                       selected
                         ? "border-primary bg-primary/5"
@@ -237,18 +228,17 @@ function CreateAgentDialog({
           <div>
             <Label className="text-xs text-muted-foreground">Model</Label>
             <p className="text-xs text-muted-foreground mt-0.5 mb-1.5">
-              Defaults to the latest model per provider; you can change it later in Settings.
+              Follow each CLI's configuration unless you choose an explicit override.
             </p>
             <div className="mt-1.5 space-y-2">
               {selectedProviders.map((provider) => (
-                <div key={provider} className="flex items-center gap-3">
-                  <span className="w-24 shrink-0 text-sm font-medium capitalize">{provider}</span>
+                <div key={provider} className="flex min-w-0 items-start gap-3">
+                  <span className="w-24 shrink-0 pt-2 text-sm font-medium">{providerLabel(provider)}</span>
                   <ModelPicker
                     provider={provider}
                     value={modelConfig[provider] ?? {}}
-                    autoSelectDefault
                     onChange={(cfg) =>
-                      setModelConfig((prev) => ({ ...prev, [provider]: cfg }))
+                      setModelConfig((prev) => normalizeAgentModelConfig(selectedProviders, { ...prev, [provider]: cfg }))
                     }
                   />
                 </div>
@@ -335,7 +325,8 @@ function AgentListItem({
     ? defaultDaemon.device_name || defaultDaemon.daemon_id || "Default environment"
     : "Any environment";
   const providersLabel =
-    agent.providers?.length > 0 ? agent.providers.join(", ") : "No providers";
+    agent.providers?.length > 0 ? agent.providers.map(providerLabel).join(", ") : "No providers";
+  const modelSummary = formatAgentModelConfig(agent);
   const maxTasks = agent.max_concurrent_tasks ?? 6;
 
   return (
@@ -382,6 +373,8 @@ function AgentListItem({
             {providersLabel}
           </span>
         </div>
+
+        <p className="mt-1 truncate text-xs text-muted-foreground" title={modelSummary}>{modelSummary}</p>
 
         <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
           <span
@@ -1197,14 +1190,22 @@ function TasksTab({ agent }: { agent: Agent }) {
   const [loading, setLoading] = useState(true);
   const issues = useIssueStore((s) => s.issues);
 
-  useEffect(() => {
-    setLoading(true);
-    api
-      .listAgentTasks(agent.id)
+  const refresh = useCallback(() => {
+    api.listAgentTasks(agent.id)
       .then(setTasks)
       .catch(() => setTasks([]))
       .finally(() => setLoading(false));
   }, [agent.id]);
+
+  useEffect(() => {
+    setLoading(true);
+    refresh();
+  }, [refresh]);
+
+  useWSEvent("task:metadata", useCallback((payload: unknown) => {
+    const metadata = payload as TaskMetadataPayload;
+    if (tasks.some((task) => task.id === metadata.task_id)) refresh();
+  }, [tasks, refresh]));
 
   if (loading) {
     return (
@@ -1294,6 +1295,12 @@ function TasksTab({ agent }: { agent: Agent }) {
                   <div className="text-xs text-muted-foreground mt-0.5">
                     <AgentTaskTime task={task} isRunning={isRunning} />
                   </div>
+                  <p className="mt-0.5 break-all text-xs text-muted-foreground">
+                    {formatTaskRunModelLabel(task)}
+                  </p>
+                  <p className="mt-0.5 break-all text-xs text-muted-foreground">
+                    {providerLabel(task.provider)}; requested model: {task.model || "Follow CLI config"}; effort override: {task.thinking_level || "Follow CLI config"}
+                  </p>
                 </div>
                 <span className={`shrink-0 text-xs font-medium ${config.color}`}>
                   {config.label}
@@ -1327,7 +1334,7 @@ function SettingsTab({
   const [defaultProvider, setDefaultProvider] = useState<string | null>(agent.default_provider ?? null);
   const [defaultDaemonId, setDefaultDaemonId] = useState<string | null>(agent.default_daemon_id ?? null);
   const [maxConcurrentTasks, setMaxConcurrentTasks] = useState<string>(String(agent.max_concurrent_tasks ?? 6));
-  const [modelConfig, setModelConfig] = useState<Record<string, AgentModelConfig>>(agent.model_config ?? {});
+  const [modelConfig, setModelConfig] = useState<Record<string, AgentModelConfig>>(() => normalizeAgentModelConfig(agent.providers ?? [], agent.model_config ?? {}));
   const [saving, setSaving] = useState(false);
   const { upload, uploading } = useFileUpload();
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -1376,7 +1383,7 @@ function SettingsTab({
     }
     setSaving(true);
     try {
-      await onSave({ name: name.trim(), description, visibility, providers, github_code_access: codeAccess as Agent["github_code_access"], default_provider: defaultProvider, default_daemon_id: defaultDaemonId, max_concurrent_tasks: parsedMaxConcurrentTasks, model_config: modelConfig });
+      await onSave({ name: name.trim(), description, visibility, providers, github_code_access: codeAccess as Agent["github_code_access"], default_provider: defaultProvider, default_daemon_id: defaultDaemonId, max_concurrent_tasks: parsedMaxConcurrentTasks, model_config: normalizeAgentModelConfig(providers, modelConfig) });
       toast.success("Settings saved");
     } catch {
       toast.error("Failed to save settings");
@@ -1513,6 +1520,8 @@ function SettingsTab({
               <button
                 key={p.key}
                 type="button"
+                aria-label={`Enable ${p.label} provider`}
+                aria-pressed={selected}
                 onClick={() => {
                   const next = selected
                     ? providers.filter((k) => k !== p.key)
@@ -1522,6 +1531,7 @@ function SettingsTab({
                     setDefaultProvider(null);
                   }
                   setProviders(next);
+                  setModelConfig((previous) => normalizeAgentModelConfig(next, previous));
                 }}
                 className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-sm transition-colors ${
                   selected
@@ -1542,25 +1552,18 @@ function SettingsTab({
       <div>
         <Label className="text-xs text-muted-foreground">Models</Label>
         <p className="text-xs text-muted-foreground mt-0.5 mb-1.5">
-          Model used per provider. &ldquo;Default&rdquo; lets each CLI pick its own default model.
+          Follow CLI config leaves model and effort decisions to the executing CLI. Explicit overrides are saved per provider.
         </p>
         <div className="mt-1.5 space-y-2">
           {providers.map((provider) => (
-            <div key={provider} className="flex items-center gap-3">
-              <span className="w-24 shrink-0 text-sm font-medium capitalize">{provider}</span>
+            <div key={provider} className="flex min-w-0 items-start gap-3">
+              <span className="w-24 shrink-0 pt-2 text-sm font-medium">{providerLabel(provider)}</span>
               <ModelPicker
                 provider={provider}
+                defaultDaemonId={defaultDaemonId}
                 value={modelConfig[provider] ?? {}}
                 onChange={(cfg) =>
-                  setModelConfig((prev) => {
-                    const next = { ...prev };
-                    if (!cfg.model && !cfg.thinking_level) {
-                      delete next[provider];
-                    } else {
-                      next[provider] = cfg;
-                    }
-                    return next;
-                  })
+                  setModelConfig((prev) => normalizeAgentModelConfig(providers, { ...prev, [provider]: cfg }))
                 }
               />
             </div>
@@ -1585,7 +1588,7 @@ function SettingsTab({
                   : "border-border hover:bg-muted"
               }`}
             >
-              <span className="font-medium capitalize">{provider}</span>
+              <span className="font-medium">{providerLabel(provider)}</span>
             </button>
           ))}
           {defaultProvider && (
@@ -1721,7 +1724,7 @@ function AgentDetail({
         </div>
       )}
 
-      <div className="flex h-12 shrink-0 items-center gap-3 border-b px-4">
+      <div className="flex min-h-12 shrink-0 items-center gap-3 border-b px-4 py-2">
         <ActorAvatar actorType="agent" actorId={agent.id} size={28} className={`rounded-md ${isArchived ? "opacity-50" : ""}`} />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
@@ -1738,7 +1741,7 @@ function AgentDetail({
             )}
             {agent.providers?.length > 0 && (
               <span className="flex items-center gap-1 rounded-md bg-muted px-1.5 py-0.5 text-xs font-medium text-muted-foreground">
-                {agent.providers.join(", ")}
+                {agent.providers.map(providerLabel).join(", ")}
               </span>
             )}
             {(!agent.default_provider || !agent.default_daemon_id) && (
@@ -1747,6 +1750,7 @@ function AgentDetail({
               </span>
             )}
           </div>
+          <p className="mt-0.5 truncate text-xs text-muted-foreground" title={formatAgentModelConfig(agent)}>{formatAgentModelConfig(agent)}</p>
         </div>
         {!isArchived && (
           <DropdownMenu>
