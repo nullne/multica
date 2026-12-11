@@ -20,6 +20,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "sonner";
 import type { Daemon, AgentRuntime } from "@/shared/types";
 import { api } from "@/shared/api";
+import { providerLabel } from "@/shared/agent-config";
 import { useRuntimeStore } from "../store";
 import { formatLastSeen } from "../utils";
 import { StatusBadge, AuthStatusBadge, InfoField } from "./shared";
@@ -325,14 +326,14 @@ export function DaemonDetail({
               providerEntries[0].runtime ? (
                 <div className="space-y-3">
                   <div className="flex items-center gap-2">
-                    <span className="text-sm font-medium capitalize">{providerEntries[0].provider}</span>
+                    <span className="text-sm font-medium">{providerLabel(providerEntries[0].provider)}</span>
                     <AuthStatusBadge authStatus={providerEntries[0].runtime.auth_status} />
                   </div>
                   <ProviderTabContent runtime={providerEntries[0].runtime} />
                 </div>
               ) : (
                 <div className="flex items-center gap-2">
-                  <span className="text-sm font-medium capitalize">{providerEntries[0].provider}</span>
+                  <span className="text-sm font-medium">{providerLabel(providerEntries[0].provider)}</span>
                   <AuthStatusBadge authStatus="not_installed" />
                 </div>
               )
@@ -341,7 +342,7 @@ export function DaemonDetail({
                 <TabsList>
                   {providerEntries.map((entry) => (
                     <TabsTrigger key={entry.provider} value={entry.provider} className="gap-1.5">
-                      <span className="capitalize">{entry.provider}</span>
+                      <span>{providerLabel(entry.provider)}</span>
                       <AuthStatusBadge authStatus={entry.runtime?.auth_status ?? "not_installed"} />
                     </TabsTrigger>
                   ))}

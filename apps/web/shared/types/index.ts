@@ -30,6 +30,7 @@ export type {
   DaemonStatus,
   RuntimeStatus,
   ModelListStatus,
+  ModelCapabilityStatus,
   ModelListRequest,
   RuntimeModel,
   RuntimeModelThinking,

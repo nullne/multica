@@ -15,9 +15,12 @@ import {
   Layers,
 } from "lucide-react";
 import { api } from "@/shared/api";
+import { formatTaskRunModelLabel, providerLabel } from "@/shared/agent-config";
+export { formatTaskRunModelLabel } from "@/shared/agent-config";
 import { useWSEvent } from "@/features/realtime";
 import type {
   TaskMessagePayload,
+  TaskMetadataPayload,
   TaskCompletedPayload,
   TaskFailedPayload,
   TaskCancelledPayload,
@@ -65,11 +68,6 @@ function formatDuration(start: string, end: string): string {
   const minutes = Math.floor(seconds / 60);
   const secs = seconds % 60;
   return `${minutes}m ${secs}s`;
-}
-
-export function formatTaskRunModelLabel(task: Pick<AgentTask, "model" | "thinking_level">): string | null {
-  const parts = [task.model, task.thinking_level].filter((part): part is string => Boolean(part));
-  return parts.length > 0 ? parts.join(" · ") : null;
 }
 
 function shortenPath(p: string): string {
@@ -255,7 +253,7 @@ export function TaskRunCard({ task, fallbackAgentName }: TaskRunCardProps) {
   const taskDaemon = taskRuntime?.daemon_ref ? daemons.find((d) => d.id === taskRuntime.daemon_ref) : null;
   const runtimeLabel = [
     taskDaemon?.device_name || taskDaemon?.daemon_id,
-    taskRuntime?.provider ?? task.provider,
+    task.provider ? providerLabel(task.provider) : null,
   ]
     .filter(Boolean)
     .join(" / ");
@@ -325,7 +323,7 @@ export function TaskRunCard({ task, fallbackAgentName }: TaskRunCardProps) {
           </CollapsibleTrigger>
 
           {modelLabel && (
-            <span className="text-xs text-muted-foreground shrink-0 truncate max-w-[180px]">
+            <span className="text-xs text-muted-foreground min-w-0 truncate max-w-[240px]" title={modelLabel} data-task-model-label>
               {modelLabel}
             </span>
           )}
@@ -381,6 +379,16 @@ export function TaskRunCard({ task, fallbackAgentName }: TaskRunCardProps) {
         </div>
 
         <CollapsibleContent>
+          <dl className="grid gap-1.5 border-t px-3 py-2 text-xs sm:grid-cols-[auto_minmax(0,1fr)]" data-task-model-details>
+            <dt className="text-muted-foreground">Provider</dt>
+            <dd className="min-w-0 break-all">{providerLabel(task.provider)}</dd>
+            <dt className="text-muted-foreground">Requested model</dt>
+            <dd className="min-w-0 break-all">{task.model || "Follow CLI config"}</dd>
+            <dt className="text-muted-foreground">Effort override</dt>
+            <dd className="min-w-0 break-all">{task.thinking_level || "Follow CLI config"}</dd>
+            <dt className="text-muted-foreground">Last confirmed model</dt>
+            <dd className="min-w-0 break-all">{task.resolved_model || "Not reported yet"}</dd>
+          </dl>
           {active ? (
             (items ?? []).length > 0 && (
               <div
@@ -579,6 +587,18 @@ export function useIssueTaskRuns(issueId: string): AgentTask[] {
   );
 
   useWSEvent(
+    "task:metadata",
+    useCallback(
+      (payload: unknown) => {
+        const p = payload as TaskMetadataPayload;
+        if (p?.issue_id !== issueId) return;
+        refresh();
+      },
+      [issueId, refresh],
+    ),
+  );
+
+  useWSEvent(
     "task:completed",
     useCallback(
       (payload: unknown) => {
@@ -738,7 +758,9 @@ export function RunTraceGroup({ tasks, fallbackAgentName }: RunTraceGroupProps) 
   if (runtimeIds.size === 1) {
     const runtime = runtimes.find((r) => r.id === tasks[0]!.runtime_id);
     const daemon = runtime?.daemon_ref ? daemons.find((d) => d.id === runtime.daemon_ref) : null;
-    runtimeLabel = [daemon?.device_name || daemon?.daemon_id, runtime?.provider]
+    const providers = new Set(tasks.map((task) => task.provider).filter(Boolean));
+    const provider = providers.size === 1 ? providerLabel(tasks[0]?.provider) : null;
+    runtimeLabel = [daemon?.device_name || daemon?.daemon_id, provider]
       .filter(Boolean)
       .join(" / ");
   }

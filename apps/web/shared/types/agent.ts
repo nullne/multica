@@ -79,6 +79,8 @@ export interface AgentTask {
   issue_id: string;
   provider?: string | null;
   model?: string | null;
+  /** Actual model explicitly confirmed by the CLI, independent of overrides. */
+  resolved_model?: string | null;
   thinking_level?: string | null;
   status: "queued" | "dispatched" | "running" | "completed" | "failed" | "cancelled";
   priority: number;
@@ -100,8 +102,7 @@ export interface AgentTask {
 
 /**
  * Per-provider model selection. Empty/missing model means "use the provider
- * CLI's own default"; empty/missing thinking_level means "use the
- * runtime/model default".
+ * CLI's own config"; empty/missing thinking_level also means "Follow CLI config".
  */
 export interface AgentModelConfig {
   model?: string;
@@ -267,7 +268,10 @@ export interface RuntimeModelThinkingLevel {
   description?: string;
 }
 
+export type ModelCapabilityStatus = "supported" | "unsupported" | "unknown";
+
 export interface RuntimeModelThinking {
+  status: ModelCapabilityStatus;
   supported_levels: RuntimeModelThinkingLevel[];
   default_level?: string;
 }
@@ -278,8 +282,8 @@ export interface RuntimeModel {
   provider?: string;
   /** The runtime's advertised preferred pick (display hint). */
   default?: boolean;
-  /** Per-model reasoning/effort catalog; absent = no thinking picker. */
-  thinking?: RuntimeModelThinking;
+  /** Per-model effort capability; absent/null means unknown, not unsupported. */
+  thinking?: RuntimeModelThinking | null;
 }
 
 export interface ModelListRequest {
@@ -287,6 +291,8 @@ export interface ModelListRequest {
   runtime_id: string;
   status: ModelListStatus;
   models?: RuntimeModel[];
+  /** CLI-reported catalog source, when discovery succeeds. */
+  source?: string;
   /** False when the provider ignores per-agent model selection. */
   supported: boolean;
   error?: string;

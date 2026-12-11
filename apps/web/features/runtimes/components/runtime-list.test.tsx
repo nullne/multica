@@ -183,9 +183,8 @@ describe("RuntimeList", () => {
     await user.click(screen.getByText("Personal (1)"));
 
     // Installed provider is shown.
-    expect(screen.getByText("claude")).toBeInTheDocument();
-    // The workspace-enabled "codex" provider is NOT advertised as missing on
-    // a personal daemon — that label only makes sense for workspace daemons.
-    expect(screen.queryByText("codex")).not.toBeInTheDocument();
+    expect(screen.getByText("Claude Code")).toBeInTheDocument();
+    // Workspace-enabled Codex is not advertised as missing on a personal daemon.
+    expect(screen.queryByText("Codex")).not.toBeInTheDocument();
   });
 });

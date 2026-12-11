@@ -13,6 +13,7 @@ import type { Daemon, AgentRuntime, WorkspaceProviderSettings, ProviderAuthStatu
 import { useWorkspaceStore } from "@/features/workspace";
 import { useRuntimeStore } from "../store";
 import { api } from "@/shared/api";
+import { providerLabel } from "@/shared/agent-config";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { formatLastSeen } from "../utils";
@@ -100,13 +101,13 @@ function DaemonListItem({
               {daemonRuntimes.map((rt) => (
                 <span key={rt.id} className="inline-flex items-center gap-0.5 text-[11px] text-muted-foreground">
                   <AuthIcon status={rt.auth_status} />
-                  <span className="capitalize">{rt.provider}</span>
+                  <span>{providerLabel(rt.provider)}</span>
                 </span>
               ))}
               {missingProviders.map((p) => (
                 <span key={p} className="inline-flex items-center gap-0.5 text-[11px] text-muted-foreground">
                   <AuthIcon status="not_installed" />
-                  <span className="capitalize">{p}</span>
+                  <span>{providerLabel(p)}</span>
                 </span>
               ))}
             </div>

@@ -18,6 +18,7 @@ export type WSEventType =
   | "agent:archived"
   | "agent:restored"
   | "task:dispatch"
+  | "task:metadata"
   | "task:progress"
   | "task:completed"
   | "task:failed"
@@ -178,6 +179,15 @@ export interface TaskDispatchPayload {
   issue_id: string;
   agent_id: string;
   runtime_id: string;
+}
+
+export interface TaskMetadataPayload {
+  task_id: string;
+  issue_id: string;
+  provider: string | null;
+  model: string | null;
+  thinking_level: string | null;
+  resolved_model?: string | null;
 }
 
 export interface TaskCompletedPayload {
