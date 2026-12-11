@@ -83,8 +83,8 @@ type codexBackend struct {
 
 func buildCodexArgs(opts ExecOptions, logger *slog.Logger) []string {
 	args := []string{"app-server", "--listen", "stdio://"}
-	extra := filterCustomArgs(opts.ExtraArgs, codexBlockedArgs, logger)
-	custom := filterCustomArgs(opts.CustomArgs, codexBlockedArgs, logger)
+	extra := filterSelectionArgs("codex", opts.ExtraArgs, opts, codexBlockedArgs, logger)
+	custom := filterSelectionArgs("codex", opts.CustomArgs, opts, codexBlockedArgs, logger)
 	// Only claim ownership of the `mcp_servers` namespace when the agent
 	// actually has a managed mcp_config. Otherwise users who configure MCP
 	// via `custom_args: ["-c", "mcp_servers.…"]` would silently lose those
@@ -587,7 +587,14 @@ func (b *codexBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 				output.WriteString(msg.Content)
 				outputMu.Unlock()
 			}
-			trySend(msgCh, msg)
+			if msg.ResolvedModel != "" {
+				select {
+				case msgCh <- msg:
+				case <-runCtx.Done():
+				}
+			} else {
+				trySend(msgCh, msg)
+			}
 			trySendString(semanticActivityCh, describeCodexSemanticActivity(msg))
 		},
 		onSemanticActivity: func(description string) {
@@ -650,16 +657,7 @@ func (b *codexBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		var finalError string
 
 		// 1. Initialize handshake
-		_, err := c.request(runCtx, "initialize", map[string]any{
-			"clientInfo": map[string]any{
-				"name":    "multica-agent-sdk",
-				"title":   "Multica Agent SDK",
-				"version": "0.2.0",
-			},
-			"capabilities": map[string]any{
-				"experimentalApi": true,
-			},
-		})
+		err := c.initialize(runCtx)
 		if err != nil {
 			drainAndWait() // flush os/exec stderr goroutine before sampling Tail
 			finalStatus = "failed"
@@ -667,11 +665,9 @@ func (b *codexBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 			resCh <- Result{Status: finalStatus, Error: finalError, DurationMs: time.Since(startTime).Milliseconds()}
 			return
 		}
-		c.notify("initialized")
 
-		// 2. Start a new thread, or resume the prior one for this issue. When
-		// resume fails (thread GCed on the server, schema drift, etc.) we fall
-		// back to a fresh thread so the task still makes progress.
+		// 2. Start a new thread, or resume the explicitly selected prior one.
+		// A failed resume is returned without silently starting another thread.
 		threadID, resumed, err := c.startOrResumeThread(runCtx, opts, b.cfg.Logger)
 		if err != nil {
 			drainAndWait() // flush os/exec stderr goroutine before sampling Tail
@@ -847,9 +843,7 @@ func (b *codexBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		if u.InputTokens == 0 && u.OutputTokens == 0 {
 			if scanned := scanCodexSessionUsage(startTime); scanned != nil {
 				u = scanned.usage
-				if scanned.model != "" && opts.Model == "" {
-					opts.Model = scanned.model
-				}
+
 			}
 		}
 
@@ -862,25 +856,22 @@ func (b *codexBackend) Execute(ctx context.Context, prompt string, opts ExecOpti
 		}
 
 		resCh <- Result{
-			Status:     finalStatus,
-			Output:     finalOutput,
-			Error:      finalError,
-			SessionID:  threadID,
-			DurationMs: duration.Milliseconds(),
-			Usage:      usageMap,
+			Status:        finalStatus,
+			Output:        finalOutput,
+			Error:         finalError,
+			SessionID:     threadID,
+			DurationMs:    duration.Milliseconds(),
+			Usage:         usageMap,
+			ResolvedModel: c.resolvedModel,
 		}
 	}()
 
 	return &Session{Messages: msgCh, Result: resCh}, nil
 }
 
-// startOrResumeThread picks between Codex's thread/resume and thread/start
-// based on opts.ResumeSessionID. When a prior thread ID is provided it first
-// tries thread/resume; any error (unknown thread, schema mismatch, transport
-// failure) is logged and the method falls back to thread/start so the task
-// still executes. The returned threadID is what subsequent turn/start calls
-// must reference, and resumed indicates whether the prior thread was picked
-// up (only useful for logging).
+// startOrResumeThread resumes an explicitly requested thread or starts a new
+// one. Resume errors are visible configuration/execution failures, never an
+// implicit fresh-thread retry.
 func (c *codexClient) startOrResumeThread(ctx context.Context, opts ExecOptions, logger *slog.Logger) (string, bool, error) {
 	if priorThreadID := opts.ResumeSessionID; priorThreadID != "" {
 		// thread/resume reuses the thread's persisted model and reasoning
@@ -897,14 +888,15 @@ func (c *codexClient) startOrResumeThread(ctx context.Context, opts ExecOptions,
 		// agent's thinking_level since.
 		applyCodexReasoningEffort(resumeParams, opts.ThinkingLevel)
 		resumeResult, err := c.request(ctx, "thread/resume", resumeParams)
-		if err == nil {
-			if threadID := extractThreadID(resumeResult); threadID != "" {
-				return threadID, true, nil
-			}
-			logger.Warn("codex thread/resume returned no thread ID; falling back to thread/start", "prior_thread_id", priorThreadID)
-		} else {
-			logger.Warn("codex thread/resume failed; falling back to thread/start", "prior_thread_id", priorThreadID, "error", err)
+		if err != nil {
+			return "", false, fmt.Errorf("codex thread/resume failed: %w", err)
 		}
+		c.recordResolvedModel(resumeResult)
+		threadID := extractThreadID(resumeResult)
+		if threadID == "" {
+			return "", false, fmt.Errorf("codex thread/resume returned no thread ID")
+		}
+		return threadID, true, nil
 	}
 
 	startParams := map[string]any{
@@ -927,6 +919,7 @@ func (c *codexClient) startOrResumeThread(ctx context.Context, opts ExecOptions,
 	if err != nil {
 		return "", false, fmt.Errorf("codex thread/start failed: %w", err)
 	}
+	c.recordResolvedModel(startResult)
 	threadID := extractThreadID(startResult)
 	if threadID == "" {
 		return "", false, fmt.Errorf("codex thread/start returned no thread ID")
@@ -1135,7 +1128,8 @@ type codexClient struct {
 	notificationProtocol string // "unknown", "legacy", "raw"
 	turnStarted          bool
 	completedTurnIDs     map[string]bool
-	emittedText          bool
+	streams              partialStream
+	resolvedModel        string
 
 	usageMu sync.Mutex
 	usage   TokenUsage // accumulated from turn events
@@ -1410,6 +1404,11 @@ func (c *codexClient) handleEvent(msg map[string]any) {
 		if c.onMessage != nil {
 			c.onMessage(Message{Type: MessageStatus, Status: "running", SessionID: c.threadID})
 		}
+	case "agent_reasoning_delta", "agent_reasoning_raw_content_delta":
+		delta, _ := msg["delta"].(string)
+		if delta != "" && c.onMessage != nil {
+			c.onMessage(Message{Type: MessageThinking, Content: delta})
+		}
 	case "agent_message":
 		text, _ := msg["message"].(string)
 		c.emitText(text)
@@ -1563,7 +1562,25 @@ func (c *codexClient) handleRawNotification(method string, params map[string]any
 
 	case "item/agentMessage/delta":
 		delta, _ := params["delta"].(string)
+		itemID, _ := params["itemId"].(string)
+		if itemID == "" {
+			itemID = extractNestedString(params, "item", "id")
+		}
+		c.streams.delta("text:"+itemID, delta)
 		c.emitText(delta)
+
+	case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
+		delta, _ := params["delta"].(string)
+		itemID, _ := params["itemId"].(string)
+		field, index := "content", params["contentIndex"]
+		if method == "item/reasoning/summaryTextDelta" {
+			field, index = "summary", params["summaryIndex"]
+		}
+		key := fmt.Sprintf("reasoning:%s:%s:%v", itemID, field, index)
+		c.streams.delta(key, delta)
+		if delta != "" && c.onMessage != nil {
+			c.onMessage(Message{Type: MessageThinking, Content: delta})
+		}
 
 	default:
 		if strings.HasPrefix(method, "item/") {
@@ -1632,13 +1649,26 @@ func (c *codexClient) handleItemNotification(method string, params map[string]an
 			})
 		}
 
+	case method == "item/completed" && itemType == "reasoning":
+		for _, field := range []string{"summary", "content"} {
+			values, _ := item[field].([]any)
+			for index, value := range values {
+				text, _ := value.(string)
+				if block, ok := value.(map[string]any); ok {
+					text, _ = block["text"].(string)
+				}
+				text = c.streams.snapshot(fmt.Sprintf("reasoning:%s:%s:%v", itemID, field, index), text)
+				if text != "" && c.onMessage != nil {
+					c.onMessage(Message{Type: MessageThinking, Content: text})
+				}
+			}
+		}
+
 	case method == "item/completed" && itemType == "agentMessage":
 		// When the stream already delivered this text via
 		// item/agentMessage/delta events, don't emit it twice.
 		text, _ := item["text"].(string)
-		if !c.emittedText {
-			c.emitText(text)
-		}
+		c.emitText(c.streams.snapshot("text:"+itemID, text))
 		phase, _ := item["phase"].(string)
 		if phase == "final_answer" && c.turnStarted {
 			if c.onTurnDone != nil {
@@ -1652,7 +1682,6 @@ func (c *codexClient) emitText(text string) {
 	if text == "" || c.onMessage == nil {
 		return
 	}
-	c.emittedText = true
 	c.onMessage(Message{Type: MessageText, Content: text})
 }
 
@@ -1907,4 +1936,20 @@ func nilIfEmpty(s string) any {
 		return nil
 	}
 	return s
+}
+
+// recordResolvedModel consumes only a model explicitly reported by app-server.
+func (c *codexClient) recordResolvedModel(raw json.RawMessage) {
+	var result struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(raw, &result) == nil {
+		model := confirmedModel(result.Model)
+		if model != "" && model != c.resolvedModel {
+			c.resolvedModel = model
+			if c.onMessage != nil {
+				c.onMessage(Message{Type: MessageStatus, Status: "running", ResolvedModel: model})
+			}
+		}
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/nullne/multica/server/pkg/protocol"
 )
 
 // ---------------------------------------------------------------------------
@@ -39,47 +40,16 @@ const (
 // runStartedAt is server-side bookkeeping for the running timeout; the UI
 // only needs Status / UpdatedAt to drive the polling loop.
 type ModelListRequest struct {
-	ID           string          `json:"id"`
-	RuntimeID    string          `json:"runtime_id"`
-	Status       ModelListStatus `json:"status"`
-	Models       []ModelEntry    `json:"models,omitempty"`
-	Supported    bool            `json:"supported"`
-	Error        string          `json:"error,omitempty"`
-	CreatedAt    time.Time       `json:"created_at"`
-	UpdatedAt    time.Time       `json:"updated_at"`
+	ID           string           `json:"id"`
+	RuntimeID    string           `json:"runtime_id"`
+	Status       ModelListStatus  `json:"status"`
+	Models       []protocol.Model `json:"models,omitempty"`
+	Source       string           `json:"source,omitempty"`
+	Supported    bool             `json:"supported"`
+	Error        string           `json:"error,omitempty"`
+	CreatedAt    time.Time        `json:"created_at"`
+	UpdatedAt    time.Time        `json:"updated_at"`
 	runStartedAt *time.Time
-}
-
-// ModelEntry mirrors agent.Model for the wire. `Default` tags the model the
-// runtime advertises as its preferred pick so the UI can badge it.
-//
-// `Thinking` carries the per-model reasoning-effort catalog discovered by
-// the daemon for runtimes that support it (claude, codex, opencode). nil
-// means "no picker for this model"; the UI hides the thinking_level selector.
-type ModelEntry struct {
-	ID       string         `json:"id"`
-	Label    string         `json:"label"`
-	Provider string         `json:"provider,omitempty"`
-	Default  bool           `json:"default,omitempty"`
-	Thinking *ModelThinking `json:"thinking,omitempty"`
-}
-
-// ModelThinking is the wire shape for the per-model thinking catalog.
-// Mirrors agent.ModelThinking so the daemon's report passes through
-// without remapping.
-type ModelThinking struct {
-	SupportedLevels []ThinkingLevelEntry `json:"supported_levels"`
-	DefaultLevel    string               `json:"default_level,omitempty"`
-}
-
-// ThinkingLevelEntry is the wire shape for a single entry in a model's
-// reasoning-effort catalog. `Value` is the literal token the daemon passes
-// to the CLI; `Label` is the display string; `Description` is optional
-// helper copy (Codex's debug-models output includes one per level).
-type ThinkingLevelEntry struct {
-	Value       string `json:"value"`
-	Label       string `json:"label"`
-	Description string `json:"description,omitempty"`
 }
 
 const (
@@ -206,13 +176,14 @@ func (s *ModelListStore) PopPendingForRuntimes(runtimeIDs []string) []*ModelList
 	return out
 }
 
-func (s *ModelListStore) Complete(id string, models []ModelEntry, supported bool) {
+func (s *ModelListStore) Complete(id string, models []protocol.Model, source string, supported bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if req, ok := s.requests[id]; ok {
 		req.Status = ModelListCompleted
 		req.Models = models
+		req.Source = source
 		req.Supported = supported
 		req.UpdatedAt = time.Now()
 	}
@@ -285,10 +256,11 @@ func (h *Handler) ReportModelListResult(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var body struct {
-		Status    string       `json:"status"` // "completed" or "failed"
-		Models    []ModelEntry `json:"models"`
-		Supported *bool        `json:"supported"`
-		Error     string       `json:"error"`
+		Status    string           `json:"status"` // "completed" or "failed"
+		Models    []protocol.Model `json:"models"`
+		Source    string           `json:"source"`
+		Supported *bool            `json:"supported"`
+		Error     string           `json:"error"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -300,7 +272,7 @@ func (h *Handler) ReportModelListResult(w http.ResponseWriter, r *http.Request) 
 		if body.Supported != nil {
 			supported = *body.Supported
 		}
-		h.ModelListStore.Complete(requestID, body.Models, supported)
+		h.ModelListStore.Complete(requestID, body.Models, body.Source, supported)
 	} else {
 		h.ModelListStore.Fail(requestID, body.Error)
 	}

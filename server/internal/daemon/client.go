@@ -87,20 +87,21 @@ func (c *Client) ReportTaskMessages(ctx context.Context, taskID string, messages
 }
 
 func (c *Client) ReportTaskExecutionMetadata(ctx context.Context, taskID, provider, model, thinkingLevel string) error {
-	body := map[string]any{}
-	if provider != "" {
-		body["provider"] = provider
-	}
-	if model != "" {
-		body["model"] = model
-	}
-	if thinkingLevel != "" {
-		body["thinking_level"] = thinkingLevel
-	}
-	return c.postJSON(ctx, fmt.Sprintf("/api/daemon/tasks/%s/metadata", taskID), body, nil)
+	return c.postJSON(ctx, fmt.Sprintf("/api/daemon/tasks/%s/metadata", taskID), map[string]any{
+		"provider":       provider,
+		"model":          model,
+		"thinking_level": thinkingLevel,
+	}, nil)
 }
 
-func (c *Client) CompleteTask(ctx context.Context, taskID, output, prURL, branchName, sessionID, workDir, model, thinkingLevel string) error {
+// ReportTaskResolvedModel patches only provider-confirmed metadata.
+func (c *Client) ReportTaskResolvedModel(ctx context.Context, taskID, resolvedModel string) error {
+	return c.postJSON(ctx, fmt.Sprintf("/api/daemon/tasks/%s/metadata", taskID), map[string]any{
+		"resolved_model": resolvedModel,
+	}, nil)
+}
+
+func (c *Client) CompleteTask(ctx context.Context, taskID, output, prURL, branchName, sessionID, workDir, resolvedModel string) error {
 	body := map[string]any{"output": output}
 	if prURL != "" {
 		body["pr_url"] = prURL
@@ -114,11 +115,8 @@ func (c *Client) CompleteTask(ctx context.Context, taskID, output, prURL, branch
 	if workDir != "" {
 		body["work_dir"] = workDir
 	}
-	if model != "" {
-		body["model"] = model
-	}
-	if thinkingLevel != "" {
-		body["thinking_level"] = thinkingLevel
+	if resolvedModel != "" {
+		body["resolved_model"] = resolvedModel
 	}
 	return c.postJSON(ctx, fmt.Sprintf("/api/daemon/tasks/%s/complete", taskID), body, nil)
 }

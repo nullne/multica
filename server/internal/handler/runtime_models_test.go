@@ -3,6 +3,8 @@ package handler
 import (
 	"testing"
 	"time"
+
+	"github.com/nullne/multica/server/pkg/protocol"
 )
 
 func TestModelListStoreLifecycle(t *testing.T) {
@@ -27,9 +29,9 @@ func TestModelListStoreLifecycle(t *testing.T) {
 	}
 
 	// Complete stores the models and supported flag.
-	s.Complete(req.ID, []ModelEntry{{ID: "m1", Label: "M1", Default: true}}, true)
+	s.Complete(req.ID, []protocol.Model{{ID: "m1", Label: "M1", Default: true, Thinking: &protocol.ModelThinking{Status: protocol.CapabilityUnknown}}}, "cli", true)
 	got := s.Get(req.ID)
-	if got == nil || got.Status != ModelListCompleted || len(got.Models) != 1 || !got.Models[0].Default {
+	if got == nil || got.Status != ModelListCompleted || len(got.Models) != 1 || !got.Models[0].Default || got.Source != "cli" || got.Models[0].Thinking.Status != protocol.CapabilityUnknown {
 		t.Fatalf("unexpected completed request: %+v", got)
 	}
 }
@@ -97,8 +99,14 @@ func TestValidateModelConfig(t *testing.T) {
 		{"model only", map[string]AgentModelConfig{"claude": {Model: "claude-fable-5"}}, true},
 		{"valid claude thinking", map[string]AgentModelConfig{"claude": {Model: "claude-opus-4-8", ThinkingLevel: "xhigh"}}, true},
 		{"valid codex thinking", map[string]AgentModelConfig{"codex": {ThinkingLevel: "minimal"}}, true},
+		{"codex catalog max", map[string]AgentModelConfig{"codex": {Model: "gpt-6.2-sol", ThinkingLevel: "max"}}, true},
+		{"codex catalog ultra", map[string]AgentModelConfig{"codex": {Model: "gpt-6.2-sol", ThinkingLevel: "ultra"}}, true},
+		{"codex future catalog value", map[string]AgentModelConfig{"codex": {ThinkingLevel: "future-effort"}}, true},
+		{"codex malformed catalog value", map[string]AgentModelConfig{"codex": {ThinkingLevel: "high; command"}}, false},
 		{"invalid claude thinking", map[string]AgentModelConfig{"claude": {ThinkingLevel: "warp9"}}, false},
 		{"thinking on unknown provider", map[string]AgentModelConfig{"gemini": {ThinkingLevel: "high"}}, false},
+		{"model on unknown provider", map[string]AgentModelConfig{"unknown": {Model: "custom"}}, false},
+		{"cursor independent effort", map[string]AgentModelConfig{"cursor": {ThinkingLevel: "high"}}, false},
 		{"opencode variant name", map[string]AgentModelConfig{"opencode": {ThinkingLevel: "fast-mode"}}, true},
 		{"opencode invalid variant", map[string]AgentModelConfig{"opencode": {ThinkingLevel: "no spaces allowed"}}, false},
 	}

@@ -993,70 +993,41 @@ func TestCodexStartOrResumeThreadResumesPriorThread(t *testing.T) {
 	}
 }
 
-func TestCodexStartOrResumeThreadFallsBackOnResumeError(t *testing.T) {
+func TestCodexStartOrResumeThreadResumeFailuresDoNotStartFresh(t *testing.T) {
 	t.Parallel()
-
-	c, fs, _ := newTestCodexClient(t)
-
-	wait := drainRPCScript(t, c, fs, []rpcResponse{
-		{
-			method:  "thread/resume",
-			errMsg:  "unknown thread",
-			errCode: -32602,
-		},
-		{
-			method: "thread/start",
-			result: json.RawMessage(`{"thread":{"id":"thr_new"}}`),
-		},
-	})
-	defer wait()
-
-	threadID, resumed, err := c.startOrResumeThread(
-		context.Background(),
-		ExecOptions{Cwd: "/work", ResumeSessionID: "thr_stale"},
-		slog.Default(),
-	)
-	if err != nil {
-		t.Fatalf("startOrResumeThread: %v", err)
-	}
-	if threadID != "thr_new" {
-		t.Errorf("threadID = %q, want thr_new (fresh thread after fallback)", threadID)
-	}
-	if resumed {
-		t.Error("expected resumed=false after falling back to thread/start")
+	for _, tc := range []struct {
+		name     string
+		response rpcResponse
+	}{
+		{"rpc-error", rpcResponse{method: "thread/resume", errMsg: "unknown thread", errCode: -32602}},
+		{"missing-id", rpcResponse{method: "thread/resume", result: json.RawMessage(`{"thread":{}}`)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, fs, _ := newTestCodexClient(t)
+			wait := drainRPCScript(t, c, fs, []rpcResponse{tc.response})
+			threadID, resumed, err := c.startOrResumeThread(context.Background(), ExecOptions{ResumeSessionID: "thr_prior"}, slog.Default())
+			wait()
+			if err == nil || threadID != "" || resumed {
+				t.Fatalf("resume failure hidden: %q %v %v", threadID, resumed, err)
+			}
+			if lines := fs.Lines(); len(lines) != 1 || !strings.Contains(lines[0], "thread/resume") {
+				t.Fatalf("unexpected retries: %v", lines)
+			}
+		})
 	}
 }
 
-func TestCodexStartOrResumeThreadFallsBackWhenResumeReturnsNoID(t *testing.T) {
+func TestCodexStartOrResumeThreadTransportFailureDoesNotStartFresh(t *testing.T) {
 	t.Parallel()
-
 	c, fs, _ := newTestCodexClient(t)
-
-	wait := drainRPCScript(t, c, fs, []rpcResponse{
-		{
-			method: "thread/resume",
-			result: json.RawMessage(`{"thread":{}}`),
-		},
-		{
-			method: "thread/start",
-			result: json.RawMessage(`{"thread":{"id":"thr_new"}}`),
-		},
-	})
-	defer wait()
-
-	threadID, resumed, err := c.startOrResumeThread(
-		context.Background(),
-		ExecOptions{ResumeSessionID: "thr_prior"},
-		slog.Default(),
-	)
-	if err != nil {
-		t.Fatalf("startOrResumeThread: %v", err)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	threadID, resumed, err := c.startOrResumeThread(ctx, ExecOptions{ResumeSessionID: "thr_prior"}, slog.Default())
+	if err == nil || threadID != "" || resumed {
+		t.Fatalf("transport failure hidden: %q %v %v", threadID, resumed, err)
 	}
-	if threadID != "thr_new" {
-		t.Errorf("threadID = %q, want thr_new", threadID)
-	}
-	if resumed {
-		t.Error("expected resumed=false when resume yielded no thread ID")
+	if lines := fs.Lines(); len(lines) != 1 || !strings.Contains(lines[0], "thread/resume") {
+		t.Fatalf("unexpected retries: %v", lines)
 	}
 }
 

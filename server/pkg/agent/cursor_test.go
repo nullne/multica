@@ -29,6 +29,7 @@ func TestBuildCursorArgs(t *testing.T) {
 	expected := []string{
 		"-p", "do something",
 		"--output-format", "stream-json",
+		"--stream-partial-output",
 		"--yolo",
 		"--workspace", "/tmp/work",
 		"--model", "composer-1.5",
@@ -66,7 +67,7 @@ func TestBuildCursorArgsMinimal(t *testing.T) {
 	t.Parallel()
 
 	args := buildCursorArgs("hello", ExecOptions{}, slog.Default())
-	expected := []string{"-p", "hello", "--output-format", "stream-json", "--yolo"}
+	expected := []string{"-p", "hello", "--output-format", "stream-json", "--stream-partial-output", "--yolo"}
 
 	if len(args) != len(expected) {
 		t.Fatalf("expected %d args, got %d: %v", len(expected), len(args), args)
@@ -178,7 +179,7 @@ func TestCursorHandleAssistantText(t *testing.T) {
 		}),
 	}
 
-	b.handleCursorAssistant(evt, ch, &output)
+	b.handleCursorAssistant(evt, ch, &output, nil)
 
 	if output.String() != "Hello from Cursor" {
 		t.Fatalf("expected output 'Hello from Cursor', got %q", output.String())
@@ -215,7 +216,7 @@ func TestCursorHandleAssistantToolUse(t *testing.T) {
 		}),
 	}
 
-	b.handleCursorAssistant(evt, ch, &output)
+	b.handleCursorAssistant(evt, ch, &output, nil)
 
 	select {
 	case m := <-ch:
@@ -295,7 +296,7 @@ func TestCursorUsageOnlyFromResult(t *testing.T) {
 		}),
 	}
 
-	b.handleCursorAssistant(evt, ch, &output)
+	b.handleCursorAssistant(evt, ch, &output, nil)
 
 	if output.String() != "hello" {
 		t.Fatalf("expected 'hello', got %q", output.String())

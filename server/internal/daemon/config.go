@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/nullne/multica/server/pkg/agent"
 )
 
 const (
@@ -96,40 +98,23 @@ func LoadConfig(overrides Overrides) (Config, error) {
 
 	// Probe available agent CLIs
 	agents := map[string]AgentEntry{}
-	claudePath := envOrDefault("MULTICA_CLAUDE_PATH", "claude")
-	if _, err := exec.LookPath(claudePath); err == nil {
-		agents["claude"] = AgentEntry{
-			Path:  claudePath,
-			Model: strings.TrimSpace(os.Getenv("MULTICA_CLAUDE_MODEL")),
+	for _, provider := range agent.Providers() {
+		prefix := "MULTICA_" + strings.ToUpper(provider.Key)
+		path := strings.TrimSpace(os.Getenv(prefix + "_PATH"))
+		if path != "" {
+			if _, err := exec.LookPath(path); err != nil {
+				continue
+			}
+		} else {
+			for _, executable := range provider.Executables {
+				if _, err := exec.LookPath(executable); err == nil {
+					path = executable
+					break
+				}
+			}
 		}
-	}
-	codexPath := envOrDefault("MULTICA_CODEX_PATH", "codex")
-	if _, err := exec.LookPath(codexPath); err == nil {
-		agents["codex"] = AgentEntry{
-			Path:  codexPath,
-			Model: strings.TrimSpace(os.Getenv("MULTICA_CODEX_MODEL")),
-		}
-	}
-	opencodePath := envOrDefault("MULTICA_OPENCODE_PATH", "opencode")
-	if _, err := exec.LookPath(opencodePath); err == nil {
-		agents["opencode"] = AgentEntry{
-			Path:  opencodePath,
-			Model: strings.TrimSpace(os.Getenv("MULTICA_OPENCODE_MODEL")),
-		}
-	}
-	// Cursor renamed its CLI binary from `agent` to `cursor-agent`; probe the
-	// current name first and fall back to the legacy one.
-	cursorPath := strings.TrimSpace(os.Getenv("MULTICA_CURSOR_PATH"))
-	if cursorPath == "" {
-		cursorPath = "cursor-agent"
-		if _, err := exec.LookPath(cursorPath); err != nil {
-			cursorPath = "agent"
-		}
-	}
-	if _, err := exec.LookPath(cursorPath); err == nil {
-		agents["cursor"] = AgentEntry{
-			Path:  cursorPath,
-			Model: strings.TrimSpace(os.Getenv("MULTICA_CURSOR_MODEL")),
+		if path != "" {
+			agents[provider.Key] = AgentEntry{Path: path, Model: strings.TrimSpace(os.Getenv(prefix + "_MODEL"))}
 		}
 	}
 	// Allow starting with zero agents — workspace provider config may trigger

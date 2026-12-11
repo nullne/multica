@@ -17,6 +17,7 @@ import (
 	"github.com/nullne/multica/server/internal/daemon/repocache"
 	"github.com/nullne/multica/server/internal/daemon/usage"
 	"github.com/nullne/multica/server/pkg/agent"
+	"github.com/nullne/multica/server/pkg/protocol"
 )
 
 // workspaceState tracks the runtimes the server projected for one workspace
@@ -664,8 +665,8 @@ func (d *Daemon) heartbeatLoop(ctx context.Context) {
 	}
 }
 
-// handleModelList resolves the provider's supported models (via static
-// catalog or local CLI discovery) and reports the result back to the
+// handleModelList discovers the installed provider's native model catalog
+// and reports the result back to the
 // server. Discovery failures are reported as failed so the UI polling
 // loop terminates with a real error instead of timing out.
 func (d *Daemon) handleModelList(ctx context.Context, pending PendingModelList) {
@@ -680,7 +681,24 @@ func (d *Daemon) handleModelList(ctx context.Context, pending PendingModelList) 
 		return
 	}
 
-	models, err := agent.ListModels(ctx, pending.Provider, entry.Path)
+	discoveryEnv := make(map[string]string)
+	if key := d.resolveProviderAPIKey(pending.Provider, ""); key != "" {
+		switch pending.Provider {
+		case "claude":
+			discoveryEnv["ANTHROPIC_API_KEY"] = key
+		case "codex":
+			discoveryEnv["CODEX_API_KEY"] = key
+		case "cursor":
+			discoveryEnv["CURSOR_API_KEY"] = key
+		case "opencode":
+			discoveryEnv["OPENAI_API_KEY"] = key
+		}
+	}
+	catalog, err := agent.DiscoverModels(ctx, pending.Provider, agent.Config{
+		ExecutablePath: entry.Path,
+		Env:            discoveryEnv,
+		Logger:         d.logger,
+	}, "")
 	if err != nil {
 		d.reportModelListResult(ctx, pending, map[string]any{
 			"status": "failed",
@@ -689,42 +707,11 @@ func (d *Daemon) handleModelList(ctx context.Context, pending PendingModelList) 
 		return
 	}
 
-	// Wire format matches handler.ModelEntry. Use structs (not
-	// map[string]string) so the Default bool and the per-model thinking
-	// catalog survive marshalling.
-	type thinkingLevelWire struct {
-		Value       string `json:"value"`
-		Label       string `json:"label"`
-		Description string `json:"description,omitempty"`
-	}
-	type modelThinkingWire struct {
-		SupportedLevels []thinkingLevelWire `json:"supported_levels"`
-		DefaultLevel    string              `json:"default_level,omitempty"`
-	}
-	type modelWire struct {
-		ID       string             `json:"id"`
-		Label    string             `json:"label"`
-		Provider string             `json:"provider,omitempty"`
-		Default  bool               `json:"default,omitempty"`
-		Thinking *modelThinkingWire `json:"thinking,omitempty"`
-	}
-	wire := make([]modelWire, 0, len(models))
-	for _, m := range models {
-		entry := modelWire{ID: m.ID, Label: m.Label, Provider: m.Provider, Default: m.Default}
-		if m.Thinking != nil {
-			levels := make([]thinkingLevelWire, 0, len(m.Thinking.SupportedLevels))
-			for _, lvl := range m.Thinking.SupportedLevels {
-				levels = append(levels, thinkingLevelWire{Value: lvl.Value, Label: lvl.Label, Description: lvl.Description})
-			}
-			entry.Thinking = &modelThinkingWire{SupportedLevels: levels, DefaultLevel: m.Thinking.DefaultLevel}
-		}
-		wire = append(wire, entry)
-	}
-
 	d.reportModelListResult(ctx, pending, map[string]any{
 		"status":    "completed",
-		"models":    wire,
-		"supported": agent.ModelSelectionSupported(pending.Provider),
+		"models":    catalog.Models,
+		"source":    catalog.Source,
+		"supported": true,
 	})
 }
 
@@ -1252,7 +1239,7 @@ func (d *Daemon) handleTask(ctx context.Context, task Task) {
 		}
 	default:
 		taskLog.Info("task completed", "status", result.Status)
-		if err := d.client.CompleteTask(ctx, task.ID, result.Comment, result.PRURL, result.BranchName, result.SessionID, result.WorkDir, result.Model, result.ThinkingLevel); err != nil {
+		if err := d.client.CompleteTask(ctx, task.ID, result.Comment, result.PRURL, result.BranchName, result.SessionID, result.WorkDir, result.ResolvedModel); err != nil {
 			taskLog.Error("complete task failed, falling back to fail", "error", err)
 			if failErr := d.client.FailTask(ctx, task.ID, fmt.Sprintf("complete task failed: %s", err.Error())); failErr != nil {
 				taskLog.Error("fail task fallback also failed", "error", failErr)
@@ -1298,6 +1285,10 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, taskLo
 		env = execenv.Reuse(task.PriorWorkDir, provider, taskCtx, d.logger)
 	}
 	if env == nil {
+		if task.PriorSessionID != "" {
+			d.logger.Info("prior execution environment unavailable; starting a new session", "task_id", task.ID)
+			task.PriorSessionID = ""
+		}
 		var err error
 		env, err = execenv.Prepare(execenv.PrepareParams{
 			WorkspacesRoot: d.cfg.WorkspacesRoot,
@@ -1399,18 +1390,21 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, taskLo
 	if model == "" {
 		model = entry.Model
 	}
-	// Per-model guard: the server validates the literal token against the
-	// provider's enum, but per-model gaps (Claude's `xhigh` on a non-Opus
-	// model, Codex's per-model `supported_reasoning_levels`) only resolve
-	// here, against the daemon's local CLI catalog. Invalid combinations
-	// log a warning and drop the level rather than failing the task, so a
-	// stale persisted value never blocks execution. Discovery errors fail
-	// open: if we can't list models, we pass the level through unchanged.
+	var configurationWarnings []string
 	if thinkingLevel != "" {
-		if valid, err := agent.ValidateThinkingLevel(ctx, provider, entry.Path, model, thinkingLevel); err == nil && !valid {
-			taskLog.Warn("thinking level not supported by model; dropping",
-				"provider", provider, "model", model, "thinking_level", thinkingLevel)
-			thinkingLevel = ""
+		catalog, discoveryErr := agent.DiscoverModels(ctx, provider, agent.Config{
+			ExecutablePath: entry.Path,
+			Env:            agentEnv,
+			Logger:         d.logger,
+		}, env.WorkDir)
+		status, validationErr := agent.ValidateThinkingLevel(catalog, model, thinkingLevel)
+		if status == protocol.CapabilityUnsupported {
+			return TaskResult{}, fmt.Errorf("invalid %s model/effort configuration: %w", provider, validationErr)
+		}
+		if status == protocol.CapabilityUnknown || discoveryErr != nil {
+			warning := fmt.Sprintf("%s could not verify effort %q for model %q; keeping the configured override", provider, thinkingLevel, model)
+			taskLog.Warn(warning, "discovery_error", discoveryErr, "validation_error", validationErr)
+			configurationWarnings = append(configurationWarnings, warning)
 		}
 	}
 
@@ -1429,7 +1423,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, taskLo
 	taskStart := time.Now()
 
 	if err := d.client.ReportTaskExecutionMetadata(ctx, task.ID, provider, model, thinkingLevel); err != nil {
-		taskLog.Warn("report task execution metadata failed", "error", err)
+		return TaskResult{}, fmt.Errorf("record execution configuration before launch: %w", err)
 	}
 
 	session, err := backend.Execute(ctx, prompt, agent.ExecOptions{
@@ -1444,141 +1438,22 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, taskLo
 		return TaskResult{}, err
 	}
 
-	// Drain message channel — forward to server for live output + log locally.
 	var toolCount atomic.Int32
+	messagesDone := make(chan struct{})
 	go func() {
-		var seq atomic.Int32
-		var mu sync.Mutex
-		var pendingText strings.Builder
-		var pendingThinking strings.Builder
-		var batch []TaskMessageData
-		callIDToTool := map[string]string{} // track callID → tool name for tool_result
-
-		flush := func() {
-			mu.Lock()
-			// Flush any accumulated thinking as a single message.
-			if pendingThinking.Len() > 0 {
-				s := seq.Add(1)
-				batch = append(batch, TaskMessageData{
-					Seq:     int(s),
-					Type:    "thinking",
-					Content: pendingThinking.String(),
-				})
-				pendingThinking.Reset()
-			}
-			// Flush any accumulated text as a single message.
-			if pendingText.Len() > 0 {
-				s := seq.Add(1)
-				batch = append(batch, TaskMessageData{
-					Seq:     int(s),
-					Type:    "text",
-					Content: pendingText.String(),
-				})
-				pendingText.Reset()
-			}
-			toSend := batch
-			batch = nil
-			mu.Unlock()
-
-			if len(toSend) > 0 {
-				sendCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				if err := d.client.ReportTaskMessages(sendCtx, task.ID, toSend); err != nil {
-					taskLog.Debug("failed to report task messages", "error", err)
-				}
-				cancel()
-			}
-		}
-
-		// Periodically flush accumulated text/thinking messages.
-		ticker := time.NewTicker(500 * time.Millisecond)
-		defer ticker.Stop()
-
-		done := make(chan struct{})
-		go func() {
-			for {
-				select {
-				case <-ticker.C:
-					flush()
-				case <-done:
-					return
-				}
-			}
-		}()
-
-		for msg := range session.Messages {
-			switch msg.Type {
-			case agent.MessageToolUse:
-				n := toolCount.Add(1)
-				taskLog.Info(fmt.Sprintf("tool #%d: %s", n, msg.Tool))
-				if msg.CallID != "" {
-					mu.Lock()
-					callIDToTool[msg.CallID] = msg.Tool
-					mu.Unlock()
-				}
-				s := seq.Add(1)
-				mu.Lock()
-				batch = append(batch, TaskMessageData{
-					Seq:   int(s),
-					Type:  "tool_use",
-					Tool:  msg.Tool,
-					Input: msg.Input,
-				})
-				mu.Unlock()
-			case agent.MessageToolResult:
-				s := seq.Add(1)
-				output := msg.Output
-				if len(output) > 8192 {
-					output = output[:8192]
-				}
-				// Resolve tool name from callID if not set directly.
-				toolName := msg.Tool
-				if toolName == "" && msg.CallID != "" {
-					mu.Lock()
-					toolName = callIDToTool[msg.CallID]
-					mu.Unlock()
-				}
-				mu.Lock()
-				batch = append(batch, TaskMessageData{
-					Seq:    int(s),
-					Type:   "tool_result",
-					Tool:   toolName,
-					Output: output,
-				})
-				mu.Unlock()
-			case agent.MessageThinking:
-				if msg.Content != "" {
-					mu.Lock()
-					pendingThinking.WriteString(msg.Content)
-					mu.Unlock()
-				}
-			case agent.MessageText:
-				if msg.Content != "" {
-					taskLog.Debug("agent", "text", truncateLog(msg.Content, 200))
-					mu.Lock()
-					pendingText.WriteString(msg.Content)
-					mu.Unlock()
-				}
-			case agent.MessageError:
-				taskLog.Error("agent error", "content", msg.Content)
-				s := seq.Add(1)
-				mu.Lock()
-				batch = append(batch, TaskMessageData{
-					Seq:     int(s),
-					Type:    "error",
-					Content: msg.Content,
-				})
-				mu.Unlock()
-			}
-		}
-
-		close(done)
-		flush() // Final flush after channel closes.
+		defer close(messagesDone)
+		d.forwardTaskMessages(task.ID, session.Messages, taskLog, configurationWarnings, &toolCount)
 	}()
 
 	result := <-session.Result
-	actualModel := model
-	if reportedModel := actualModelFromUsage(result.Usage); reportedModel != "" {
-		actualModel = reportedModel
+	<-messagesDone
+	actualModel := result.ResolvedModel
+	if actualModel != "" {
+		reportCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := d.client.ReportTaskResolvedModel(reportCtx, task.ID, actualModel); err != nil {
+			taskLog.Warn("failed to persist final resolved model", "model", actualModel, "error", err)
+		}
+		cancel()
 	}
 	elapsed := time.Since(taskStart).Round(time.Second)
 	taskLog.Info("agent finished",
@@ -1598,8 +1473,9 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, taskLo
 			Comment:       result.Output,
 			SessionID:     result.SessionID,
 			WorkDir:       env.WorkDir,
-			Model:         actualModel,
+			Model:         model,
 			ThinkingLevel: thinkingLevel,
+			ResolvedModel: actualModel,
 		}, nil
 	case "timeout":
 		return TaskResult{}, fmt.Errorf("%s timed out after %s", provider, d.cfg.AgentTimeout)
@@ -1608,7 +1484,7 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, taskLo
 		if errMsg == "" {
 			errMsg = fmt.Sprintf("%s execution %s", provider, result.Status)
 		}
-		return TaskResult{Status: "blocked", Comment: errMsg, Model: actualModel, ThinkingLevel: thinkingLevel}, nil
+		return TaskResult{Status: "blocked", Comment: errMsg, Model: model, ThinkingLevel: thinkingLevel, ResolvedModel: actualModel}, nil
 	}
 }
 

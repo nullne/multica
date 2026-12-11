@@ -135,6 +135,19 @@ func Reuse(workDir, provider string, task TaskContextForEnv, logger *slog.Logger
 		WorkDir: workDir,
 		logger:  logger,
 	}
+	if provider == "codex" {
+		codexHome := filepath.Join(env.RootDir, "codex-home")
+		info, err := os.Stat(codexHome)
+		if err != nil || !info.IsDir() {
+			logger.Warn("execenv: prior codex-home is unavailable; cannot resume", "workdir", workDir)
+			return nil
+		}
+		env.CodexHome = codexHome
+		if err := writeSkillFiles(filepath.Join(codexHome, "skills"), task.AgentSkills); err != nil {
+			logger.Warn("execenv: refresh codex skills failed", "error", err)
+			return nil
+		}
+	}
 
 	// Refresh context files (issue_context.md, skills).
 	if err := writeContextFiles(workDir, provider, task); err != nil {
