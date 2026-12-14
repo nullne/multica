@@ -29,6 +29,12 @@ export interface WorkspaceProviderSettings {
   providers?: Record<string, ProviderConfig>;
 }
 
+/** Retention policy for per-task execution environments on daemons. */
+export interface WorkspaceCleanupSettings {
+  /** Days an unused task workdir is kept before daemons delete it; 0 disables cleanup. */
+  workdir_retention_days: number;
+}
+
 export type ProviderValidationStatus =
   | "valid"
   | "invalid"

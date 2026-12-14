@@ -1,8 +1,12 @@
 package daemon
 
 import (
+	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNormalizeServerBaseURL(t *testing.T) {
@@ -227,5 +231,61 @@ func TestProviderAPIKeyEnv(t *testing.T) {
 	}
 	if env := providerAPIKeyEnv("unknown", "k"); len(env) != 0 {
 		t.Fatalf("unknown provider must inject nothing, got %v", env)
+	}
+}
+
+func TestCleanupExpiredWorkdirsHonoursRetentionAndActiveEnvs(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now()
+	mkEnv := func(ws, name string, age time.Duration) string {
+		envRoot := filepath.Join(root, ws, name)
+		if err := os.MkdirAll(envRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		used := now.Add(-age)
+		if err := os.Chtimes(envRoot, used, used); err != nil {
+			t.Fatal(err)
+		}
+		return envRoot
+	}
+	expired := mkEnv("ws-7d", "expired", 8*24*time.Hour)
+	running := mkEnv("ws-7d", "running", 8*24*time.Hour)
+	fresh := mkEnv("ws-7d", "fresh", 24*time.Hour)
+	disabled := mkEnv("ws-off", "old", 400*24*time.Hour)
+
+	d := &Daemon{
+		cfg:        Config{WorkspacesRoot: root},
+		logger:     slog.Default(),
+		activeEnvs: map[string]bool{running: true},
+		workspaces: map[string]*workspaceState{
+			"ws-7d":  {workspaceID: "ws-7d", workdirRetentionDays: 7},
+			"ws-off": {workspaceID: "ws-off", workdirRetentionDays: 0},
+		},
+	}
+	d.cleanupExpiredWorkdirs(now)
+
+	if _, err := os.Stat(expired); !os.IsNotExist(err) {
+		t.Fatalf("expired env should be removed")
+	}
+	for _, p := range []string{running, fresh, disabled} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("%s should be kept: %v", p, err)
+		}
+	}
+}
+
+func TestApplyWorkspaceConfigUpdatesRetention(t *testing.T) {
+	d := &Daemon{workspaces: map[string]*workspaceState{
+		"ws-1": {workspaceID: "ws-1", workdirRetentionDays: 7},
+	}}
+	d.applyWorkspaceConfig(map[string]WorkspaceConfig{
+		"ws-1":    {WorkdirRetentionDays: 2},
+		"unknown": {WorkdirRetentionDays: 9},
+	})
+	if got := d.workspaces["ws-1"].workdirRetentionDays; got != 2 {
+		t.Fatalf("retention = %d, want 2", got)
+	}
+	if _, ok := d.workspaces["unknown"]; ok {
+		t.Fatal("unknown workspace must not be created")
 	}
 }

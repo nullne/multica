@@ -38,12 +38,13 @@ type DaemonRegisterRequest struct {
 
 // WorkspaceRegistration describes a daemon's projection into one workspace.
 type WorkspaceRegistration struct {
-	WorkspaceID    string                    `json:"workspace_id"`
-	WorkspaceName  string                    `json:"workspace_name"`
-	Enabled        bool                      `json:"enabled"`
-	Runtimes       []AgentRuntimeResponse    `json:"runtimes"`
-	Repos          []RepoData                `json:"repos"`
-	ProviderConfig map[string]map[string]any `json:"provider_config,omitempty"`
+	WorkspaceID          string                    `json:"workspace_id"`
+	WorkspaceName        string                    `json:"workspace_name"`
+	Enabled              bool                      `json:"enabled"`
+	Runtimes             []AgentRuntimeResponse    `json:"runtimes"`
+	Repos                []RepoData                `json:"repos"`
+	ProviderConfig       map[string]map[string]any `json:"provider_config,omitempty"`
+	WorkdirRetentionDays int                       `json:"workdir_retention_days"`
 }
 
 func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
@@ -149,12 +150,13 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 		wsProviderConfig := daemonProviderConfig(ps)
 
 		workspaceRegs = append(workspaceRegs, WorkspaceRegistration{
-			WorkspaceID:    uuidToString(wsID),
-			WorkspaceName:  ws.Name,
-			Enabled:        enabled,
-			Runtimes:       runtimeResp,
-			Repos:          repos,
-			ProviderConfig: wsProviderConfig,
+			WorkspaceID:          uuidToString(wsID),
+			WorkspaceName:        ws.Name,
+			Enabled:              enabled,
+			Runtimes:             runtimeResp,
+			Repos:                repos,
+			ProviderConfig:       wsProviderConfig,
+			WorkdirRetentionDays: parseCleanupSettings(ws.Settings).WorkdirRetentionDays,
 		})
 
 		if enabled {
@@ -388,6 +390,7 @@ func (h *Handler) DaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// Project the union of provider configs across enabled workspaces so the
 	// daemon can auto-install any provider any of its workspaces wants.
 	var enabledSettings []WorkspaceProviderSettings
+	workspaceConfig := make(map[string]map[string]any)
 	if enabled, err := h.Queries.ListEnabledWorkspacesForDaemon(r.Context(), daemon.ID); err == nil {
 		for _, wsID := range enabled {
 			ws, err := h.Queries.GetWorkspace(r.Context(), wsID)
@@ -395,10 +398,16 @@ func (h *Handler) DaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			enabledSettings = append(enabledSettings, parseProviderSettings(ws.Settings))
+			workspaceConfig[uuidToString(wsID)] = map[string]any{
+				"workdir_retention_days": parseCleanupSettings(ws.Settings).WorkdirRetentionDays,
+			}
 		}
 	}
 	if merged := mergeDaemonProviderConfigs(enabledSettings); len(merged) > 0 {
 		resp["provider_config"] = merged
+	}
+	if len(workspaceConfig) > 0 {
+		resp["workspace_config"] = workspaceConfig
 	}
 
 	writeJSON(w, http.StatusOK, resp)
