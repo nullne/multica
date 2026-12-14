@@ -162,6 +162,8 @@ func NewRouter(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus) chi.Route
 					r.Get("/telegram-notifications", h.GetWorkspaceTelegramNotifications)
 					r.Put("/telegram-notifications", h.UpsertWorkspaceTelegramNotifications)
 					r.Delete("/telegram-notifications", h.DeleteWorkspaceTelegramNotifications)
+					r.Get("/cleanup", h.GetWorkspaceCleanup)
+					r.Put("/cleanup", h.UpdateWorkspaceCleanup)
 					r.Post("/update-all-daemons", h.UpdateAllDaemons)
 					r.Get("/github/install-url", h.GitHubInstallURL)
 					r.Get("/github/status", h.GitHubStatus)

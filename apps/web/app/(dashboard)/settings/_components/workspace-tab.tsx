@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Save, LogOut, Send, Trash2 } from "lucide-react";
+import { Save, LogOut, Send, Trash2, Eraser } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
@@ -47,6 +47,9 @@ export function WorkspaceTab() {
   const [telegramChatId, setTelegramChatId] = useState("");
   const [telegramSaving, setTelegramSaving] = useState(false);
   const [telegramLoading, setTelegramLoading] = useState(true);
+  const [retentionDays, setRetentionDays] = useState("");
+  const [retentionLoading, setRetentionLoading] = useState(true);
+  const [retentionSaving, setRetentionSaving] = useState(false);
   const [confirmAction, setConfirmAction] = useState<{
     title: string;
     description: string;
@@ -73,6 +76,32 @@ export function WorkspaceTab() {
       // silently ignore
     }).finally(() => setTelegramLoading(false));
   }, [workspace?.id]);
+
+  useEffect(() => {
+    if (!workspace) return;
+    api.getWorkspaceCleanup(workspace.id).then((s) => {
+      setRetentionDays(String(s.workdir_retention_days));
+    }).catch(() => {
+      // silently ignore
+    }).finally(() => setRetentionLoading(false));
+  }, [workspace?.id]);
+
+  const parsedRetentionDays = Number.parseInt(retentionDays, 10);
+  const retentionValid = Number.isInteger(parsedRetentionDays) && parsedRetentionDays >= 0 && parsedRetentionDays <= 365;
+
+  const handleRetentionSave = async () => {
+    if (!workspace || !retentionValid) return;
+    setRetentionSaving(true);
+    try {
+      const updated = await api.updateWorkspaceCleanup(workspace.id, { workdir_retention_days: parsedRetentionDays });
+      setRetentionDays(String(updated.workdir_retention_days));
+      toast.success("Cleanup policy saved");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Failed to save cleanup policy");
+    } finally {
+      setRetentionSaving(false);
+    }
+  };
 
   const handleTelegramGroupSave = async () => {
     if (!workspace) return;
@@ -262,6 +291,62 @@ export function WorkspaceTab() {
               <p className="text-xs text-muted-foreground">
                 Only admins and owners can update workspace settings.
               </p>
+            )}
+          </CardContent>
+        </Card>
+      </section>
+
+      {/* Execution environment cleanup */}
+      <section className="space-y-4">
+        <div className="flex items-center gap-2">
+          <Eraser className="h-4 w-4 text-muted-foreground" />
+          <h2 className="text-sm font-semibold">Execution Environments</h2>
+        </div>
+
+        <Card>
+          <CardContent className="space-y-3">
+            {retentionLoading ? (
+              <p className="text-xs text-muted-foreground">Loading…</p>
+            ) : (
+              <>
+                <p className="text-xs text-muted-foreground">
+                  Each issue&apos;s task runs in its own working directory on the daemon so follow-up tasks can resume
+                  where the agent left off. Directories that stay unused longer than the retention period are deleted
+                  automatically. Set 0 to keep them forever.
+                </p>
+                <div>
+                  <Label className="text-xs text-muted-foreground">Retention (days)</Label>
+                  <Input
+                    type="number"
+                    min={0}
+                    max={365}
+                    step={1}
+                    value={retentionDays}
+                    onChange={(e) => setRetentionDays(e.target.value)}
+                    disabled={!canManageWorkspace}
+                    className="mt-1 w-32"
+                    aria-invalid={!retentionValid}
+                  />
+                  {!retentionValid && (
+                    <p className="mt-1 text-xs text-destructive">Enter a whole number between 0 and 365.</p>
+                  )}
+                </div>
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <Button
+                    size="sm"
+                    onClick={handleRetentionSave}
+                    disabled={retentionSaving || !retentionValid || !canManageWorkspace}
+                  >
+                    <Save className="h-3 w-3" />
+                    {retentionSaving ? "Saving…" : "Save"}
+                  </Button>
+                </div>
+                {!canManageWorkspace && (
+                  <p className="text-xs text-muted-foreground">
+                    Only admins and owners can change the cleanup policy.
+                  </p>
+                )}
+              </>
             )}
           </CardContent>
         </Card>

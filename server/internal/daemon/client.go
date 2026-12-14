@@ -152,6 +152,16 @@ type HeartbeatResponse struct {
 	PendingUpdates    []PendingUpdate           `json:"pending_updates,omitempty"`
 	PendingModelLists []PendingModelList        `json:"pending_model_lists,omitempty"`
 	ProviderConfig    map[string]ProviderConfig `json:"provider_config,omitempty"`
+	// WorkspaceConfig carries per-workspace settings the daemon enforces
+	// locally, keyed by workspace ID, so changes apply without a restart.
+	WorkspaceConfig map[string]WorkspaceConfig `json:"workspace_config,omitempty"`
+}
+
+// WorkspaceConfig holds the per-workspace settings a daemon enforces locally.
+type WorkspaceConfig struct {
+	// WorkdirRetentionDays is how long an unused task execution environment
+	// is kept before the daemon deletes it. 0 disables automatic cleanup.
+	WorkdirRetentionDays int `json:"workdir_retention_days"`
 }
 
 // PendingPing represents a ping test request from the server.
@@ -275,6 +285,8 @@ type WorkspaceRegistration struct {
 	Runtimes       []Runtime                 `json:"runtimes"`
 	Repos          []RepoData                `json:"repos"`
 	ProviderConfig map[string]ProviderConfig `json:"provider_config,omitempty"`
+	// WorkdirRetentionDays mirrors WorkspaceConfig.WorkdirRetentionDays.
+	WorkdirRetentionDays int `json:"workdir_retention_days"`
 }
 
 // RegisterResponse holds the server's response to a daemon registration.

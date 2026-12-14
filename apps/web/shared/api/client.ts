@@ -7,6 +7,7 @@ import type {
   NotificationChannel,
   UpsertTelegramChannelRequest,
   WorkspaceTelegramSettings,
+  WorkspaceCleanupSettings,
   UpsertWorkspaceTelegramRequest,
   CreateMemberRequest,
   UpdateMemberRequest,
@@ -316,6 +317,18 @@ export class ApiClient {
 
   async upsertWorkspaceTelegramNotifications(workspaceId: string, data: UpsertWorkspaceTelegramRequest): Promise<WorkspaceTelegramSettings> {
     return this.fetch(`/api/workspaces/${workspaceId}/telegram-notifications`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+    });
+  }
+
+  async getWorkspaceCleanup(workspaceId: string): Promise<WorkspaceCleanupSettings> {
+    return this.fetch(`/api/workspaces/${workspaceId}/cleanup`);
+  }
+
+  async updateWorkspaceCleanup(workspaceId: string, data: WorkspaceCleanupSettings): Promise<WorkspaceCleanupSettings> {
+    return this.fetch(`/api/workspaces/${workspaceId}/cleanup`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(data),

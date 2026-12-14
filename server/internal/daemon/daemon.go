@@ -23,9 +23,10 @@ import (
 // workspaceState tracks the runtimes the server projected for one workspace
 // (per-(workspace, provider) rows the scheduler dispatches to).
 type workspaceState struct {
-	workspaceID string
-	enabled     bool
-	runtimeIDs  []string
+	workspaceID          string
+	enabled              bool
+	runtimeIDs           []string
+	workdirRetentionDays int // 0 disables automatic env cleanup
 }
 
 // Daemon is the local agent runtime that polls for and executes tasks.
@@ -41,6 +42,7 @@ type Daemon struct {
 	runtimeIndex map[string]Runtime // runtimeID -> Runtime for provider lookups
 	taskBranches map[string]string  // taskID -> latest checked out branch
 	taskTokens   map[string]string  // taskID -> GitHub installation token (cleared on task end)
+	activeEnvs   map[string]bool    // env roots of tasks currently running (never cleaned up)
 	reloading    sync.Mutex         // prevents concurrent reload
 
 	cancelFunc    context.CancelFunc // set by Run(); called by triggerRestart
@@ -78,6 +80,7 @@ func New(cfg Config, logger *slog.Logger) *Daemon {
 		runtimeIndex: make(map[string]Runtime),
 		taskBranches: make(map[string]string),
 		taskTokens:   make(map[string]string),
+		activeEnvs:   make(map[string]bool),
 	}
 	d.runUpdateFn = d.runUpdate
 	return d
@@ -127,6 +130,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	go d.assignmentSyncLoop(ctx)
 	go d.usageScanLoop(ctx)
 	go d.autoUpdateLoop(ctx)
+	go d.workdirCleanupLoop(ctx)
 	go d.serveHealth(ctx, healthLn, time.Now())
 	return d.pollLoop(ctx)
 }
@@ -262,9 +266,10 @@ func (d *Daemon) applyRegisterResponse(resp *RegisterResponse) {
 			d.runtimeIndex[rt.ID] = rt
 		}
 		d.workspaces[ws.WorkspaceID] = &workspaceState{
-			workspaceID: ws.WorkspaceID,
-			enabled:     ws.Enabled,
-			runtimeIDs:  runtimeIDs,
+			workspaceID:          ws.WorkspaceID,
+			enabled:              ws.Enabled,
+			runtimeIDs:           runtimeIDs,
+			workdirRetentionDays: ws.WorkdirRetentionDays,
 		}
 	}
 }
@@ -639,6 +644,8 @@ func (d *Daemon) heartbeatLoop(ctx context.Context) {
 				p := pending
 				go d.handleModelList(ctx, p)
 			}
+
+			d.applyWorkspaceConfig(resp.WorkspaceConfig)
 
 			// Auto-install newly enabled providers (same cadence as auth check).
 			if refreshAuth && len(resp.ProviderConfig) > 0 && d.reconciling.CompareAndSwap(false, true) {
@@ -1276,13 +1283,23 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, taskLo
 		}
 	}
 
+	// Keep the env out of retention cleanup while the task runs, and record
+	// the use on both ends so expiry counts from the last activity.
+	env.Touch()
+	d.setEnvActive(env.RootDir, true)
+	defer func() {
+		d.setEnvActive(env.RootDir, false)
+		env.Touch()
+	}()
+
 	// Inject runtime-specific config (meta skill) so the agent discovers .agent_context/.
 	if err := execenv.InjectRuntimeConfig(env.WorkDir, provider, taskCtx); err != nil {
 		d.logger.Warn("execenv: inject runtime config failed (non-fatal)", "error", err)
 	}
-	// NOTE: No cleanup — workdir is preserved for reuse by future tasks on
-	// the same (agent, issue) pair. The work_dir path is stored in DB on
+	// NOTE: No cleanup here — workdir is preserved for reuse by future tasks
+	// on the same (agent, issue) pair. The work_dir path is stored in DB on
 	// task completion and passed back via PriorWorkDir on the next claim.
+	// Idle envs expire via workdirCleanupLoop per the workspace's retention.
 
 	prompt := BuildPrompt(task)
 
@@ -1516,4 +1533,75 @@ func convertSkillsForEnv(skills []SkillData) []execenv.SkillContextForEnv {
 		}
 	}
 	return result
+}
+
+// applyWorkspaceConfig updates the per-workspace settings the daemon enforces
+// locally from a heartbeat response.
+func (d *Daemon) applyWorkspaceConfig(config map[string]WorkspaceConfig) {
+	if len(config) == 0 {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for id, cfg := range config {
+		if ws, ok := d.workspaces[id]; ok {
+			ws.workdirRetentionDays = cfg.WorkdirRetentionDays
+		}
+	}
+}
+
+func (d *Daemon) setEnvActive(envRoot string, active bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if active {
+		d.activeEnvs[envRoot] = true
+	} else {
+		delete(d.activeEnvs, envRoot)
+	}
+}
+
+// workdirCleanupLoop periodically deletes task execution environments that
+// exceeded their workspace's retention. The first pass runs shortly after
+// startup so a long-idle machine reclaims space without waiting a full
+// interval.
+func (d *Daemon) workdirCleanupLoop(ctx context.Context) {
+	if err := sleepWithContext(ctx, 5*time.Minute); err != nil {
+		return
+	}
+	d.cleanupExpiredWorkdirs(time.Now())
+
+	ticker := time.NewTicker(DefaultWorkdirCleanupInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.cleanupExpiredWorkdirs(time.Now())
+		}
+	}
+}
+
+// cleanupExpiredWorkdirs runs one cleanup pass over every workspace with a
+// positive retention, skipping envs of running tasks.
+func (d *Daemon) cleanupExpiredWorkdirs(now time.Time) {
+	d.mu.Lock()
+	retention := make(map[string]int, len(d.workspaces))
+	for id, ws := range d.workspaces {
+		if ws.workdirRetentionDays > 0 {
+			retention[id] = ws.workdirRetentionDays
+		}
+	}
+	skip := make(map[string]bool, len(d.activeEnvs))
+	for root := range d.activeEnvs {
+		skip[root] = true
+	}
+	d.mu.Unlock()
+
+	for id, days := range retention {
+		removed := execenv.CleanupExpired(d.cfg.WorkspacesRoot, id, time.Duration(days)*24*time.Hour, now, skip, d.logger)
+		if removed > 0 {
+			d.logger.Info("workdir cleanup: removed expired envs", "workspace_id", id, "removed", removed, "retention_days", days)
+		}
+	}
 }

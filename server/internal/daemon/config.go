@@ -29,6 +29,9 @@ const (
 	// DefaultAutoUpdateCheckInterval is how often the daemon polls GitHub
 	// Releases for a newer CLI version when auto-update is enabled.
 	DefaultAutoUpdateCheckInterval = 6 * time.Hour
+	// DefaultWorkdirCleanupInterval is how often the daemon scans for task
+	// execution environments that exceeded their workspace's retention.
+	DefaultWorkdirCleanupInterval = 1 * time.Hour
 )
 
 // Config holds all daemon configuration.
