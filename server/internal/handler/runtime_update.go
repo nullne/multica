@@ -24,12 +24,13 @@ const (
 	UpdateTimeout   UpdateStatus = "timeout"
 )
 
-// UpdateRequest represents a pending or completed CLI update request.
+// UpdateRequest represents a pending or completed CLI update request. Requests
+// are keyed by daemon UUID because the daemon heartbeat is the only delivery
+// path; a runtime-initiated update resolves to the runtime's daemon.
 type UpdateRequest struct {
 	ID            string       `json:"id"`
 	DaemonID      string       `json:"daemon_id"`
-	RuntimeID     string       `json:"runtime_id,omitempty"` // deprecated: use DaemonID
-	Target        string       `json:"target"`               // "multica", "claude", "codex", etc.
+	Target        string       `json:"target"` // "multica", "claude", "codex", etc.
 	Status        UpdateStatus `json:"status"`
 	TargetVersion string       `json:"target_version"`
 	Output        string       `json:"output,omitempty"`
@@ -48,10 +49,6 @@ func NewUpdateStore() *UpdateStore {
 	return &UpdateStore{
 		requests: make(map[string]*UpdateRequest),
 	}
-}
-
-func (s *UpdateStore) Create(runtimeID, targetVersion string) (*UpdateRequest, error) {
-	return s.CreateWithTarget(runtimeID, "multica", targetVersion)
 }
 
 // CreateForDaemon creates an update request keyed by daemon UUID.
@@ -84,36 +81,7 @@ func (s *UpdateStore) CreateForDaemon(daemonID, target, targetVersion string) (*
 	return req, nil
 }
 
-func (s *UpdateStore) CreateWithTarget(runtimeID, target, targetVersion string) (*UpdateRequest, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	for id, req := range s.requests {
-		if time.Since(req.CreatedAt) > 5*time.Minute {
-			delete(s.requests, id)
-		}
-	}
-
-	for _, req := range s.requests {
-		if req.RuntimeID == runtimeID && req.Target == target && (req.Status == UpdatePending || req.Status == UpdateRunning) {
-			return nil, errUpdateInProgress
-		}
-	}
-
-	req := &UpdateRequest{
-		ID:            randomID(),
-		RuntimeID:     runtimeID,
-		Target:        target,
-		Status:        UpdatePending,
-		TargetVersion: targetVersion,
-		CreatedAt:     time.Now(),
-		UpdatedAt:     time.Now(),
-	}
-	s.requests[req.ID] = req
-	return req, nil
-}
-
-var errUpdateInProgress = &updateError{msg: "an update is already in progress for this runtime"}
+var errUpdateInProgress = &updateError{msg: "an update is already in progress for this daemon"}
 
 type updateError struct{ msg string }
 
@@ -136,29 +104,14 @@ func (s *UpdateStore) Get(id string) *UpdateRequest {
 	return req
 }
 
-// PopPending returns and marks as running the first pending update for a runtime or daemon.
-func (s *UpdateStore) PopPending(id string) *UpdateRequest {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	for _, req := range s.requests {
-		if (req.RuntimeID == id || req.DaemonID == id) && req.Status == UpdatePending {
-			req.Status = UpdateRunning
-			req.UpdatedAt = time.Now()
-			return req
-		}
-	}
-	return nil
-}
-
-// PopAllPending returns and marks as running all pending updates for a daemon or runtime.
-func (s *UpdateStore) PopAllPending(id string) []*UpdateRequest {
+// PopAllPending returns and marks as running all pending updates for a daemon.
+func (s *UpdateStore) PopAllPending(daemonID string) []*UpdateRequest {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	var result []*UpdateRequest
 	for _, req := range s.requests {
-		if (req.DaemonID == id || req.RuntimeID == id) && req.Status == UpdatePending {
+		if req.DaemonID == daemonID && req.Status == UpdatePending {
 			req.Status = UpdateRunning
 			req.UpdatedAt = time.Now()
 			result = append(result, req)
@@ -214,7 +167,11 @@ func (h *Handler) InitiateUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	update, err := h.UpdateStore.Create(uuidToString(rt.ID), req.TargetVersion)
+	if !rt.DaemonRef.Valid {
+		writeError(w, http.StatusBadRequest, "runtime is not attached to a daemon")
+		return
+	}
+	update, err := h.UpdateStore.CreateForDaemon(uuidToString(rt.DaemonRef), "multica", req.TargetVersion)
 	if err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return
@@ -259,16 +216,12 @@ func (h *Handler) ReportUpdateResult(w http.ResponseWriter, r *http.Request) {
 	case "failed":
 		h.UpdateStore.Fail(updateID, req.Error)
 	case "running":
-		// Mark daemon/runtime as "updating" in DB.
+		// Mark the daemon (and, for multica updates, its runtimes) as "updating".
 		if update != nil {
-			if update.DaemonID != "" {
-				if update.Target == "multica" {
-					h.Queries.SetDaemonAndRuntimesUpdating(r.Context(), parseUUID(update.DaemonID))
-				} else {
-					h.Queries.SetDaemonStatus(r.Context(), db.SetDaemonStatusParams{ID: parseUUID(update.DaemonID), Status: "updating"})
-				}
-			} else if update.RuntimeID != "" {
-				h.Queries.SetRuntimeStatus(r.Context(), db.SetRuntimeStatusParams{ID: parseUUID(update.RuntimeID), Status: "updating"})
+			if update.Target == "multica" {
+				h.Queries.SetDaemonAndRuntimesUpdating(r.Context(), parseUUID(update.DaemonID))
+			} else {
+				h.Queries.SetDaemonStatus(r.Context(), db.SetDaemonStatusParams{ID: parseUUID(update.DaemonID), Status: "updating"})
 			}
 		}
 	default:
@@ -278,14 +231,10 @@ func (h *Handler) ReportUpdateResult(w http.ResponseWriter, r *http.Request) {
 
 	// Restore status to "online" when update finishes (success or failure).
 	if (req.Status == "completed" || req.Status == "failed") && update != nil {
-		if update.DaemonID != "" {
-			h.Queries.SetDaemonStatus(r.Context(), db.SetDaemonStatusParams{ID: parseUUID(update.DaemonID), Status: "online"})
-			// For multica updates, also restore runtimes.
-			if update.Target == "multica" {
-				h.Queries.UpdateRuntimesHeartbeatByDaemon(r.Context(), parseUUID(update.DaemonID))
-			}
-		} else if update.RuntimeID != "" {
-			h.Queries.SetRuntimeStatus(r.Context(), db.SetRuntimeStatusParams{ID: parseUUID(update.RuntimeID), Status: "online"})
+		h.Queries.SetDaemonStatus(r.Context(), db.SetDaemonStatusParams{ID: parseUUID(update.DaemonID), Status: "online"})
+		// For multica updates, also restore runtimes.
+		if update.Target == "multica" {
+			h.Queries.UpdateRuntimesHeartbeatByDaemon(r.Context(), parseUUID(update.DaemonID))
 		}
 	}
 

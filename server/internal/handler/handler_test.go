@@ -2738,6 +2738,11 @@ func TestRuntimeVisibilityRespectsAssignmentAndMembership(t *testing.T) {
 	if queued.Target != "multica" || queued.TargetVersion != "v0.2.999" {
 		t.Fatalf("InitiateUpdate baseline: expected multica@v0.2.999 update, got %+v", queued)
 	}
+	// The daemon heartbeat is the only delivery path, so the request must be
+	// keyed by the runtime's daemon or it would sit pending until timeout.
+	if queued.DaemonID == "" || len(testHandler.UpdateStore.PopAllPending(queued.DaemonID)) != 1 {
+		t.Fatalf("InitiateUpdate baseline: update not deliverable via daemon heartbeat: %+v", queued)
+	}
 
 	// Disable the daemon for this workspace and force the runtime offline as
 	// the disable handler would have done.
