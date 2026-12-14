@@ -501,11 +501,10 @@ func (h *Handler) ClaimTaskByRuntime(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			// Inject workspace-level provider API key for the runtime's provider.
+			// A disabled provider must not leak its (possibly stale) key, or it
+			// would override the daemon host's own CLI login.
 			if runtimeProvider != "" {
-				ps := parseProviderSettings(ws.Settings)
-				if pc, ok := ps.Providers[runtimeProvider]; ok && pc.APIKey != "" {
-					resp.ProviderAPIKey = pc.APIKey
-				}
+				resp.ProviderAPIKey = parseProviderSettings(ws.Settings).APIKeyFor(runtimeProvider)
 			}
 		}
 	}

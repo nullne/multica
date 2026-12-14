@@ -122,3 +122,31 @@ func TestValidateProviderAPIKeyUnsupportedAndEmpty(t *testing.T) {
 		t.Fatalf("expected invalid status for empty key, got %q", empty.Status)
 	}
 }
+
+func TestAPIKeyForIgnoresDisabledProvider(t *testing.T) {
+	ps := parseProviderSettings([]byte(`{"providers":{
+		"claude":{"enabled":false,"api_key":"sk-ant-stale"},
+		"codex":{"enabled":true,"api_key":"sk-codex-live"}
+	}}`))
+
+	if got := ps.APIKeyFor("claude"); got != "" {
+		t.Fatalf("disabled provider must not expose its key, got %q", got)
+	}
+	if got := ps.APIKeyFor("codex"); got != "sk-codex-live" {
+		t.Fatalf("enabled provider key = %q, want sk-codex-live", got)
+	}
+	if got := ps.APIKeyFor("cursor"); got != "" {
+		t.Fatalf("unknown provider key = %q, want empty", got)
+	}
+
+	cfg := daemonProviderConfig(ps)
+	if cfg["claude"]["api_key"] != "" {
+		t.Fatalf("daemon provider config leaked disabled key: %v", cfg["claude"])
+	}
+	if cfg["claude"]["enabled"] != false {
+		t.Fatalf("daemon provider config must keep enabled flag: %v", cfg["claude"])
+	}
+	if cfg["codex"]["api_key"] != "sk-codex-live" {
+		t.Fatalf("daemon provider config dropped enabled key: %v", cfg["codex"])
+	}
+}

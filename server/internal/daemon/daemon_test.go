@@ -208,3 +208,20 @@ func TestApplyRegisterResponseKeepsHiddenRuntimesOutOfActiveAssignments(t *testi
 		t.Fatalf("expected hidden workspace to stay out of active assignment set, got %+v", hidden)
 	}
 }
+
+func TestResolveProviderAPIKeyIgnoresDisabledProvider(t *testing.T) {
+	d := &Daemon{providerConfigs: map[string]ProviderConfig{
+		"claude": {Enabled: false, APIKey: "sk-ant-stale"},
+		"codex":  {Enabled: true, APIKey: "sk-codex-live"},
+	}}
+
+	if got := d.resolveProviderAPIKey("claude", ""); got != "" {
+		t.Fatalf("disabled provider must not resolve a key, got %q", got)
+	}
+	if got := d.resolveProviderAPIKey("codex", ""); got != "sk-codex-live" {
+		t.Fatalf("enabled provider key = %q, want sk-codex-live", got)
+	}
+	if got := d.resolveProviderAPIKey("claude", "sk-ant-task"); got != "sk-ant-task" {
+		t.Fatalf("task-level key must win, got %q", got)
+	}
+}

@@ -755,3 +755,25 @@ func TestBuildClaudeArgsExtraArgsBeforeCustomArgsAndFiltersBoth(t *testing.T) {
 		t.Fatalf("expected extra args before custom args, got %v", args)
 	}
 }
+
+func TestBuildEnvOmittingDropsHostKeyButKeepsExplicit(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "host-key")
+
+	env := buildEnvOmitting(nil, "ANTHROPIC_API_KEY")
+	for _, e := range env {
+		if strings.HasPrefix(e, "ANTHROPIC_API_KEY=") {
+			t.Fatalf("host ANTHROPIC_API_KEY must be omitted, got %q", e)
+		}
+	}
+
+	env = buildEnvOmitting(map[string]string{"ANTHROPIC_API_KEY": "injected"}, "ANTHROPIC_API_KEY")
+	found := false
+	for _, e := range env {
+		if e == "ANTHROPIC_API_KEY=injected" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("explicitly injected key must be kept, got %v", env)
+	}
+}
