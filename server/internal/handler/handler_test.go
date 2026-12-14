@@ -15,7 +15,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nullne/multica/server/internal/auth"
-	"github.com/nullne/multica/server/internal/codeagent"
 	"github.com/nullne/multica/server/internal/events"
 	"github.com/nullne/multica/server/internal/realtime"
 	db "github.com/nullne/multica/server/pkg/db/generated"
@@ -2723,13 +2722,21 @@ func TestRuntimeVisibilityRespectsAssignmentAndMembership(t *testing.T) {
 		t.Fatalf("InitiatePing baseline: expected 200, got %d: %s", w.Code, w.Body.String())
 	}
 
+	// The per-runtime update targets the multica CLI, so a multica release
+	// tag must be accepted regardless of the runtime's code agent provider.
 	w = httptest.NewRecorder()
-	codexVersion, _ := codeagent.Version("codex")
-	req = wsMemberRequest("POST", "/api/runtimes/"+runtimeID+"/update", map[string]any{"target_version": codexVersion})
+	req = wsMemberRequest("POST", "/api/runtimes/"+runtimeID+"/update", map[string]any{"target_version": "v0.2.999"})
 	req = withURLParam(req, "runtimeId", runtimeID)
 	testHandler.InitiateUpdate(w, req)
 	if w.Code != http.StatusOK {
 		t.Fatalf("InitiateUpdate baseline: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var queued UpdateRequest
+	if err := json.Unmarshal(w.Body.Bytes(), &queued); err != nil {
+		t.Fatalf("InitiateUpdate baseline: decode response: %v", err)
+	}
+	if queued.Target != "multica" || queued.TargetVersion != "v0.2.999" {
+		t.Fatalf("InitiateUpdate baseline: expected multica@v0.2.999 update, got %+v", queued)
 	}
 
 	// Disable the daemon for this workspace and force the runtime offline as

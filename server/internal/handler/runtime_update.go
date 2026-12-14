@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/nullne/multica/server/internal/codeagent"
 	db "github.com/nullne/multica/server/pkg/db/generated"
 )
 
@@ -194,7 +193,9 @@ func (s *UpdateStore) Fail(id string, errMsg string) {
 // Handlers
 // ---------------------------------------------------------------------------
 
-// InitiateUpdate creates a new CLI update request (protected route, called by frontend).
+// InitiateUpdate queues an update of the multica CLI on the daemon behind a
+// runtime (protected route, called by frontend). The target version is a
+// multica release tag; code agent CLIs are updated via UpdateAllDaemons.
 func (h *Handler) InitiateUpdate(w http.ResponseWriter, r *http.Request) {
 	rt, ok := h.requireRuntimeAccess(w, r)
 	if !ok {
@@ -210,10 +211,6 @@ func (h *Handler) InitiateUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.TargetVersion == "" {
 		writeError(w, http.StatusBadRequest, "target_version is required")
-		return
-	}
-	if verified, ok := codeagent.Version(rt.Provider); ok && req.TargetVersion != verified {
-		writeError(w, http.StatusBadRequest, "target_version is repository-owned")
 		return
 	}
 

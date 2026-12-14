@@ -141,9 +141,9 @@ export function UpdateSection({
           // ignore poll errors
         }
       }, 2000);
-    } catch {
+    } catch (e) {
       setStatus("failed");
-      setError("Failed to initiate update");
+      setError(e instanceof Error && e.message ? e.message : "Failed to initiate update");
       setUpdating(false);
     }
   };
