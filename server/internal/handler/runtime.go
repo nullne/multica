@@ -211,10 +211,8 @@ func (h *Handler) requireRuntimeAccess(w http.ResponseWriter, r *http.Request) (
 // workspace has an API key configured for this provider, the runtime is
 // effectively "ready" (key will be injected at task time).
 func effectiveAuthStatus(daemonStatus, provider string, ps WorkspaceProviderSettings) string {
-	if daemonStatus == "unauthenticated" && ps.Providers != nil {
-		if cfg, ok := ps.Providers[provider]; ok && cfg.APIKey != "" {
-			return "ready"
-		}
+	if daemonStatus == "unauthenticated" && ps.APIKeyFor(provider) != "" {
+		return "ready"
 	}
 	return daemonStatus
 }

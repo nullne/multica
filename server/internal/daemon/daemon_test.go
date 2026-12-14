@@ -209,19 +209,23 @@ func TestApplyRegisterResponseKeepsHiddenRuntimesOutOfActiveAssignments(t *testi
 	}
 }
 
-func TestResolveProviderAPIKeyIgnoresDisabledProvider(t *testing.T) {
-	d := &Daemon{providerConfigs: map[string]ProviderConfig{
-		"claude": {Enabled: false, APIKey: "sk-ant-stale"},
-		"codex":  {Enabled: true, APIKey: "sk-codex-live"},
-	}}
-
-	if got := d.resolveProviderAPIKey("claude", ""); got != "" {
-		t.Fatalf("disabled provider must not resolve a key, got %q", got)
+func TestProviderAPIKeyEnv(t *testing.T) {
+	cases := map[string]string{
+		"claude":   "ANTHROPIC_API_KEY",
+		"codex":    "CODEX_API_KEY",
+		"opencode": "OPENAI_API_KEY",
+		"cursor":   "CURSOR_API_KEY",
 	}
-	if got := d.resolveProviderAPIKey("codex", ""); got != "sk-codex-live" {
-		t.Fatalf("enabled provider key = %q, want sk-codex-live", got)
+	for provider, want := range cases {
+		env := providerAPIKeyEnv(provider, "k")
+		if len(env) != 1 || env[want] != "k" {
+			t.Fatalf("%s: env = %v, want {%s: k}", provider, env, want)
+		}
 	}
-	if got := d.resolveProviderAPIKey("claude", "sk-ant-task"); got != "sk-ant-task" {
-		t.Fatalf("task-level key must win, got %q", got)
+	if env := providerAPIKeyEnv("claude", ""); len(env) != 0 {
+		t.Fatalf("empty key must inject nothing, got %v", env)
+	}
+	if env := providerAPIKeyEnv("unknown", "k"); len(env) != 0 {
+		t.Fatalf("unknown provider must inject nothing, got %v", env)
 	}
 }

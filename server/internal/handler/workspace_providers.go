@@ -164,16 +164,42 @@ func (ps WorkspaceProviderSettings) APIKeyFor(provider string) string {
 	return cfg.APIKey
 }
 
+// daemonProviderConfig projects the install-relevant provider settings for a
+// daemon. API keys are deliberately not included: a key is scoped to one
+// workspace and is delivered per task (claim) or per model-list request, so
+// a daemon serving several workspaces never caches a key from one of them.
 func daemonProviderConfig(ps WorkspaceProviderSettings) map[string]map[string]any {
 	out := make(map[string]map[string]any)
 	for provider, cfg := range ps.Providers {
 		out[provider] = map[string]any{
 			"enabled":        cfg.Enabled,
-			"api_key":        ps.APIKeyFor(provider),
 			"target_version": codeagent.MustVersion(provider),
 		}
 	}
 	return out
+}
+
+// mergeDaemonProviderConfigs unions the provider configs of every workspace a
+// daemon serves: a provider is enabled for the daemon if any workspace enables
+// it. Used by register and heartbeat so both paths project the same shape.
+func mergeDaemonProviderConfigs(settings []WorkspaceProviderSettings) map[string]map[string]any {
+	merged := make(map[string]map[string]any)
+	for _, ps := range settings {
+		for k, v := range daemonProviderConfig(ps) {
+			cur := merged[k]
+			if cur == nil {
+				merged[k] = v
+				continue
+			}
+			if enabled, _ := v["enabled"].(bool); enabled {
+				cur["enabled"] = true
+			}
+			if cur["target_version"] == "" && v["target_version"] != "" {
+				cur["target_version"] = v["target_version"]
+			}
+		}
+	}
+	return merged
 }
 
 func isSupportedProvider(provider string) bool {

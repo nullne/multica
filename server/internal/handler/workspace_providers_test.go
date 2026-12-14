@@ -139,14 +139,30 @@ func TestAPIKeyForIgnoresDisabledProvider(t *testing.T) {
 		t.Fatalf("unknown provider key = %q, want empty", got)
 	}
 
-	cfg := daemonProviderConfig(ps)
-	if cfg["claude"]["api_key"] != "" {
-		t.Fatalf("daemon provider config leaked disabled key: %v", cfg["claude"])
+	for provider, cfg := range daemonProviderConfig(ps) {
+		if _, leaked := cfg["api_key"]; leaked {
+			t.Fatalf("daemon provider config must never carry api_key: %s=%v", provider, cfg)
+		}
 	}
-	if cfg["claude"]["enabled"] != false {
-		t.Fatalf("daemon provider config must keep enabled flag: %v", cfg["claude"])
+}
+
+func TestMergeDaemonProviderConfigsUnionsEnabledWithoutKeys(t *testing.T) {
+	a := parseProviderSettings([]byte(`{"providers":{"claude":{"enabled":false,"api_key":"sk-ant-a"},"codex":{"enabled":true}}}`))
+	b := parseProviderSettings([]byte(`{"providers":{"claude":{"enabled":true,"api_key":"sk-ant-b"}}}`))
+
+	merged := mergeDaemonProviderConfigs([]WorkspaceProviderSettings{a, b})
+	if merged["claude"]["enabled"] != true {
+		t.Fatalf("claude must be enabled when any workspace enables it: %v", merged["claude"])
 	}
-	if cfg["codex"]["api_key"] != "sk-codex-live" {
-		t.Fatalf("daemon provider config dropped enabled key: %v", cfg["codex"])
+	if merged["codex"]["enabled"] != true {
+		t.Fatalf("codex must stay enabled: %v", merged["codex"])
+	}
+	for provider, cfg := range merged {
+		if _, leaked := cfg["api_key"]; leaked {
+			t.Fatalf("merged config must never carry api_key: %s=%v", provider, cfg)
+		}
+	}
+	if got := mergeDaemonProviderConfigs(nil); len(got) != 0 {
+		t.Fatalf("no workspaces must yield empty config, got %v", got)
 	}
 }

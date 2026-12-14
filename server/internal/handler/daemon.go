@@ -119,34 +119,18 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 		enabledByWorkspace[uuidToString(wsID)] = struct{}{}
 	}
 
-	mergedProviderConfig := make(map[string]map[string]any)
-	mergeProviderConfig := func(ps WorkspaceProviderSettings) {
-		for k, v := range daemonProviderConfig(ps) {
-			cur := mergedProviderConfig[k]
-			if cur == nil {
-				mergedProviderConfig[k] = v
-				continue
-			}
-			// Provider is "enabled across daemon" if any workspace enables it.
-			if enabled, _ := v["enabled"].(bool); enabled {
-				cur["enabled"] = true
-			}
-			if cur["api_key"] == "" && v["api_key"] != "" {
-				cur["api_key"] = v["api_key"]
-			}
-			if cur["target_version"] == "" && v["target_version"] != "" {
-				cur["target_version"] = v["target_version"]
-			}
-		}
-	}
-
 	workspaceRegs := make([]WorkspaceRegistration, 0, len(memberWorkspaces))
+	// Only workspaces the daemon actually serves contribute to the merged
+	// provider config, matching the heartbeat projection.
+	var enabledSettings []WorkspaceProviderSettings
 
 	for _, ws := range memberWorkspaces {
 		wsID := ws.ID
 		_, enabled := enabledByWorkspace[uuidToString(wsID)]
 		ps := parseProviderSettings(ws.Settings)
-		mergeProviderConfig(ps)
+		if enabled {
+			enabledSettings = append(enabledSettings, ps)
+		}
 
 		runtimeResp, err := h.projectDaemonRuntimes(r.Context(), daemon, req, ps, wsID)
 		if err != nil {
@@ -190,7 +174,7 @@ func (h *Handler) DaemonRegister(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"daemon":          daemonToResponse(daemon),
 		"workspaces":      workspaceRegs,
-		"provider_config": mergedProviderConfig,
+		"provider_config": mergeDaemonProviderConfigs(enabledSettings),
 	})
 }
 
@@ -373,20 +357,29 @@ func (h *Handler) DaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
 	// while the heartbeat is daemon-scoped, so project across all runtimes.
 	if runtimes, err := h.Queries.ListRuntimesByDaemon(r.Context(), daemon.ID); err == nil && len(runtimes) > 0 {
 		runtimeIDs := make([]string, 0, len(runtimes))
-		providerByRuntime := make(map[string]string, len(runtimes))
+		runtimeByID := make(map[string]db.AgentRuntime, len(runtimes))
 		for _, rt := range runtimes {
 			id := uuidToString(rt.ID)
 			runtimeIDs = append(runtimeIDs, id)
-			providerByRuntime[id] = rt.Provider
+			runtimeByID[id] = rt
 		}
 		if pendingModels := h.ModelListStore.PopPendingForRuntimes(runtimeIDs); len(pendingModels) > 0 {
 			out := make([]map[string]string, len(pendingModels))
 			for i, m := range pendingModels {
-				out[i] = map[string]string{
+				rt := runtimeByID[m.RuntimeID]
+				entry := map[string]string{
 					"id":         m.ID,
 					"runtime_id": m.RuntimeID,
-					"provider":   providerByRuntime[m.RuntimeID],
+					"provider":   rt.Provider,
 				}
+				// The key is scoped to the runtime's own workspace, like a
+				// task claim; the daemon never caches it.
+				if ws, err := h.Queries.GetWorkspace(r.Context(), rt.WorkspaceID); err == nil {
+					if key := parseProviderSettings(ws.Settings).APIKeyFor(rt.Provider); key != "" {
+						entry["provider_api_key"] = key
+					}
+				}
+				out[i] = entry
 			}
 			resp["pending_model_lists"] = out
 		}
@@ -394,33 +387,17 @@ func (h *Handler) DaemonHeartbeat(w http.ResponseWriter, r *http.Request) {
 
 	// Project the union of provider configs across enabled workspaces so the
 	// daemon can auto-install any provider any of its workspaces wants.
-	merged := make(map[string]map[string]any)
+	var enabledSettings []WorkspaceProviderSettings
 	if enabled, err := h.Queries.ListEnabledWorkspacesForDaemon(r.Context(), daemon.ID); err == nil {
 		for _, wsID := range enabled {
 			ws, err := h.Queries.GetWorkspace(r.Context(), wsID)
 			if err != nil {
 				continue
 			}
-			ps := parseProviderSettings(ws.Settings)
-			for k, v := range daemonProviderConfig(ps) {
-				cur := merged[k]
-				if cur == nil {
-					merged[k] = v
-					continue
-				}
-				if enabled, _ := v["enabled"].(bool); enabled {
-					cur["enabled"] = true
-				}
-				if cur["api_key"] == "" && v["api_key"] != "" {
-					cur["api_key"] = v["api_key"]
-				}
-				if cur["target_version"] == "" && v["target_version"] != "" {
-					cur["target_version"] = v["target_version"]
-				}
-			}
+			enabledSettings = append(enabledSettings, parseProviderSettings(ws.Settings))
 		}
 	}
-	if len(merged) > 0 {
+	if merged := mergeDaemonProviderConfigs(enabledSettings); len(merged) > 0 {
 		resp["provider_config"] = merged
 	}
 
