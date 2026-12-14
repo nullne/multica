@@ -171,6 +171,8 @@ type PendingModelList struct {
 	ID        string `json:"id"`
 	RuntimeID string `json:"runtime_id"`
 	Provider  string `json:"provider"`
+	// ProviderAPIKey is the key of the runtime's own workspace, if any.
+	ProviderAPIKey string `json:"provider_api_key,omitempty"`
 }
 
 // SendDaemonHeartbeat sends a single heartbeat for the daemon (covers all runtimes).
@@ -246,10 +248,11 @@ func (c *Client) DeregisterDaemon(ctx context.Context, daemonUUID string) error 
 	}, nil)
 }
 
-// ProviderConfig holds workspace-level provider configuration from the server.
+// ProviderConfig holds the install-relevant provider configuration projected
+// by the server across the workspaces this daemon serves. API keys are never
+// part of it: they arrive per task claim or per model-list request.
 type ProviderConfig struct {
 	Enabled       bool   `json:"enabled"`
-	APIKey        string `json:"api_key,omitempty"`
 	TargetVersion string `json:"target_version,omitempty"`
 }
 

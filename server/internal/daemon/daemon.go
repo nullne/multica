@@ -35,14 +35,13 @@ type Daemon struct {
 	repoCache *repocache.Cache
 	logger    *slog.Logger
 
-	mu              sync.Mutex
-	daemonUUID      string // server-assigned daemon row UUID (user-scoped)
-	workspaces      map[string]*workspaceState
-	runtimeIndex    map[string]Runtime        // runtimeID -> Runtime for provider lookups
-	taskBranches    map[string]string         // taskID -> latest checked out branch
-	taskTokens      map[string]string         // taskID -> GitHub installation token (cleared on task end)
-	providerConfigs map[string]ProviderConfig // provider -> workspace-level config (API keys, etc.)
-	reloading       sync.Mutex                // prevents concurrent reload
+	mu           sync.Mutex
+	daemonUUID   string // server-assigned daemon row UUID (user-scoped)
+	workspaces   map[string]*workspaceState
+	runtimeIndex map[string]Runtime // runtimeID -> Runtime for provider lookups
+	taskBranches map[string]string  // taskID -> latest checked out branch
+	taskTokens   map[string]string  // taskID -> GitHub installation token (cleared on task end)
+	reloading    sync.Mutex         // prevents concurrent reload
 
 	cancelFunc    context.CancelFunc // set by Run(); called by triggerRestart
 	restartBinary string             // non-empty after a successful update; path to the new binary
@@ -71,15 +70,14 @@ type Daemon struct {
 func New(cfg Config, logger *slog.Logger) *Daemon {
 	cacheRoot := filepath.Join(cfg.WorkspacesRoot, ".repos")
 	d := &Daemon{
-		cfg:             cfg,
-		client:          NewClient(cfg.ServerBaseURL),
-		repoCache:       repocache.New(cacheRoot, logger),
-		logger:          logger,
-		workspaces:      make(map[string]*workspaceState),
-		runtimeIndex:    make(map[string]Runtime),
-		taskBranches:    make(map[string]string),
-		taskTokens:      make(map[string]string),
-		providerConfigs: make(map[string]ProviderConfig),
+		cfg:          cfg,
+		client:       NewClient(cfg.ServerBaseURL),
+		repoCache:    repocache.New(cacheRoot, logger),
+		logger:       logger,
+		workspaces:   make(map[string]*workspaceState),
+		runtimeIndex: make(map[string]Runtime),
+		taskBranches: make(map[string]string),
+		taskTokens:   make(map[string]string),
 	}
 	d.runUpdateFn = d.runUpdate
 	return d
@@ -199,11 +197,6 @@ func (d *Daemon) registerWithServer(ctx context.Context) error {
 			d.mu.Unlock()
 		}
 		if boot.ProviderConfig != nil {
-			d.mu.Lock()
-			for k, v := range boot.ProviderConfig {
-				d.providerConfigs[k] = v
-			}
-			d.mu.Unlock()
 			d.autoInstallProviders(ctx, boot.ProviderConfig)
 		}
 		runtimes = d.detectLocalRuntimes(ctx)
@@ -221,12 +214,6 @@ func (d *Daemon) registerWithServer(ctx context.Context) error {
 	}
 
 	if resp.ProviderConfig != nil {
-		d.mu.Lock()
-		for k, v := range resp.ProviderConfig {
-			d.providerConfigs[k] = v
-		}
-		d.mu.Unlock()
-
 		agentsBefore := len(d.cfg.Agents)
 		d.autoInstallProviders(ctx, resp.ProviderConfig)
 		if len(d.cfg.Agents) > agentsBefore {
@@ -404,12 +391,6 @@ func collectSanitizedEnv() map[string]string {
 // reconcileProviders checks heartbeat provider config against locally installed
 // agents and auto-installs + re-registers any missing ones.
 func (d *Daemon) reconcileProviders(ctx context.Context, config map[string]ProviderConfig) {
-	d.mu.Lock()
-	for k, v := range config {
-		d.providerConfigs[k] = v
-	}
-	d.mu.Unlock()
-
 	agentsBefore := len(d.cfg.Agents)
 	d.autoInstallProviders(ctx, config)
 
@@ -471,21 +452,24 @@ func (d *Daemon) autoInstallProviders(ctx context.Context, providerConfig map[st
 	}
 }
 
-// resolveProviderAPIKey returns the API key to use for a provider.
-// Prefers the task-level key (from task claim), falls back to the cached
-// workspace-level key, and returns empty if neither is set (user self-auth).
-// A disabled provider never contributes its key: an injected key takes
-// precedence over the host's CLI login, so a stale one would break auth.
-func (d *Daemon) resolveProviderAPIKey(provider, taskAPIKey string) string {
-	if taskAPIKey != "" {
-		return taskAPIKey
+// providerAPIKeyEnv returns the environment variable the provider's CLI reads
+// its API key from. An empty key yields no entries, so the CLI falls back to
+// its own login (an injected key always takes precedence over that login).
+func providerAPIKeyEnv(provider, key string) map[string]string {
+	if key == "" {
+		return nil
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if cfg, ok := d.providerConfigs[provider]; ok && cfg.Enabled {
-		return cfg.APIKey
+	switch provider {
+	case "claude":
+		return map[string]string{"ANTHROPIC_API_KEY": key}
+	case "codex":
+		return map[string]string{"CODEX_API_KEY": key}
+	case "opencode":
+		return map[string]string{"OPENAI_API_KEY": key}
+	case "cursor":
+		return map[string]string{"CURSOR_API_KEY": key}
 	}
-	return ""
+	return nil
 }
 
 // providerFallbackPaths returns additional paths to check when the binary is
@@ -683,22 +667,9 @@ func (d *Daemon) handleModelList(ctx context.Context, pending PendingModelList) 
 		return
 	}
 
-	discoveryEnv := make(map[string]string)
-	if key := d.resolveProviderAPIKey(pending.Provider, ""); key != "" {
-		switch pending.Provider {
-		case "claude":
-			discoveryEnv["ANTHROPIC_API_KEY"] = key
-		case "codex":
-			discoveryEnv["CODEX_API_KEY"] = key
-		case "cursor":
-			discoveryEnv["CURSOR_API_KEY"] = key
-		case "opencode":
-			discoveryEnv["OPENAI_API_KEY"] = key
-		}
-	}
 	catalog, err := agent.DiscoverModels(ctx, pending.Provider, agent.Config{
 		ExecutablePath: entry.Path,
-		Env:            discoveryEnv,
+		Env:            providerAPIKeyEnv(pending.Provider, pending.ProviderAPIKey),
 		Logger:         d.logger,
 	}, "")
 	if err != nil {
@@ -1327,22 +1298,16 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, taskLo
 		"MULTICA_TASK_ID":      task.ID,
 	}
 
-	// Inject workspace-level provider API key if available.
-	// This allows running without per-user CLI auth (e.g. `claude login`).
-	if apiKey := d.resolveProviderAPIKey(provider, task.ProviderAPIKey); apiKey != "" {
-		d.logger.Info("injecting provider API key", "provider", provider, "key_len", len(apiKey), "from_task", task.ProviderAPIKey != "")
-		switch provider {
-		case "claude":
-			agentEnv["ANTHROPIC_API_KEY"] = apiKey
-		case "codex":
-			agentEnv["CODEX_API_KEY"] = apiKey
-		case "opencode":
-			agentEnv["OPENAI_API_KEY"] = apiKey
-		case "cursor":
-			agentEnv["CURSOR_API_KEY"] = apiKey
+	// Inject the task's workspace-level provider API key if the claim carried
+	// one. This allows running without per-user CLI auth (e.g. `claude login`).
+	// Keys are never cached across tasks: each claim is scoped to its workspace.
+	if keyEnv := providerAPIKeyEnv(provider, task.ProviderAPIKey); len(keyEnv) > 0 {
+		d.logger.Info("injecting provider API key", "provider", provider, "key_len", len(task.ProviderAPIKey))
+		for k, v := range keyEnv {
+			agentEnv[k] = v
 		}
 	} else {
-		d.logger.Warn("no provider API key available", "provider", provider, "task_key_present", task.ProviderAPIKey != "")
+		d.logger.Info("no provider API key in claim, using host CLI login", "provider", provider)
 	}
 	// Point Codex to the per-task CODEX_HOME so it discovers skills natively
 	// without polluting the system ~/.codex/skills/.
