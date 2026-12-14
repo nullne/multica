@@ -474,13 +474,15 @@ func (d *Daemon) autoInstallProviders(ctx context.Context, providerConfig map[st
 // resolveProviderAPIKey returns the API key to use for a provider.
 // Prefers the task-level key (from task claim), falls back to the cached
 // workspace-level key, and returns empty if neither is set (user self-auth).
+// A disabled provider never contributes its key: an injected key takes
+// precedence over the host's CLI login, so a stale one would break auth.
 func (d *Daemon) resolveProviderAPIKey(provider, taskAPIKey string) string {
 	if taskAPIKey != "" {
 		return taskAPIKey
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if cfg, ok := d.providerConfigs[provider]; ok {
+	if cfg, ok := d.providerConfigs[provider]; ok && cfg.Enabled {
 		return cfg.APIKey
 	}
 	return ""

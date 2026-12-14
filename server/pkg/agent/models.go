@@ -46,8 +46,11 @@ func DiscoverModels(ctx context.Context, provider string, cfg Config, cwd string
 	runCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	env := buildEnv(cfg.Env)
-	if provider == "codex" {
+	switch provider {
+	case "codex":
 		env = buildEnvOmitting(cfg.Env, "OPENAI_API_KEY")
+	case "claude":
+		env = buildEnvOmitting(cfg.Env, "ANTHROPIC_API_KEY")
 	}
 	versionCtx, versionCancel := context.WithTimeout(runCtx, 2*time.Second)
 	cmd := discoveryCommand(versionCtx, provider, cfg.ExecutablePath, env, cwd, "--version")

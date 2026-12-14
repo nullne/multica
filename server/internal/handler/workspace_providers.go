@@ -153,12 +153,23 @@ func rejectConfiguredTargetVersions(ps WorkspaceProviderSettings) error {
 	return nil
 }
 
+// APIKeyFor returns the workspace API key for provider, or "" when the
+// provider is disabled or has no key. Disabled providers never expose their
+// key so a stale value cannot override the daemon host's own CLI login.
+func (ps WorkspaceProviderSettings) APIKeyFor(provider string) string {
+	cfg, ok := ps.Providers[provider]
+	if !ok || !cfg.Enabled {
+		return ""
+	}
+	return cfg.APIKey
+}
+
 func daemonProviderConfig(ps WorkspaceProviderSettings) map[string]map[string]any {
 	out := make(map[string]map[string]any)
 	for provider, cfg := range ps.Providers {
 		out[provider] = map[string]any{
 			"enabled":        cfg.Enabled,
-			"api_key":        cfg.APIKey,
+			"api_key":        ps.APIKeyFor(provider),
 			"target_version": codeagent.MustVersion(provider),
 		}
 	}

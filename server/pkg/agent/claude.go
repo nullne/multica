@@ -63,7 +63,10 @@ func (b *claudeBackend) Execute(ctx context.Context, prompt string, opts ExecOpt
 	if opts.Cwd != "" {
 		cmd.Dir = opts.Cwd
 	}
-	cmd.Env = buildEnv(b.cfg.Env)
+	// Omit the host's ANTHROPIC_API_KEY so claude authenticates via its own
+	// login (or an explicitly injected key in cfg.Env) instead of whatever
+	// the daemon host happens to export; an env key overrides claude.ai login.
+	cmd.Env = buildEnvOmitting(b.cfg.Env, "ANTHROPIC_API_KEY")
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
